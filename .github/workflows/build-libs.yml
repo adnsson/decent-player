@@ -16,6 +16,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Fetch xiph/flac source if missing
+        run: |
+          FLAC_DIR="libs/decent-media3-decoder-flac/src/main/jni/libflac"
+          if [ ! -f "$FLAC_DIR/CMakeLists.txt" ]; then
+            rm -rf "$FLAC_DIR"
+            git clone --depth 1 https://github.com/xiph/flac.git "$FLAC_DIR"
+          fi
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
