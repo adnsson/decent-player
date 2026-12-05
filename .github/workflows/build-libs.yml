@@ -7,7 +7,7 @@ on:
       - '**/*.cpp'
       - '**/*.h'
       - '**/*.kt'
-      - '.github/workflows/build-libs.yml'
+      - '.github/workflows/**'
 
 jobs:
   build-aar:
@@ -33,8 +33,35 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Build Release AAR Only
-        run: gradle bundleReleaseAar --stacktrace
+      - name: Locate module and build Release AAR
+        run: |
+          MODULE_BUILD=$(grep -rl "com.decent.usbaudio" --include="build.gradle*" . | head -n 1)
+          MODULE_DIR=$(dirname "$MODULE_BUILD")
+          echo "Found USB audio module at: $MODULE_DIR"
+          cd "$MODULE_DIR"
+          if [ ! -f settings.gradle ] && [ ! -f settings.gradle.kts ] && [ ! -f ../settings.gradle ] && [ ! -f ../settings.gradle.kts ]; then
+            cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+              plugins {
+                  id("com.android.library") version "8.9.1"
+                  id("org.jetbrains.kotlin.android") version "2.1.20"
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          EOF
+          fi
+          gradle bundleReleaseAar --stacktrace
 
       - name: Upload AAR Artifact
         uses: actions/upload-artifact@v4
