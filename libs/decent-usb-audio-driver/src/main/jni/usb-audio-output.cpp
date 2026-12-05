@@ -190,6 +190,26 @@ static bool submitFeedbackUrb(UsbAudioContext *ctx) {
 }
 
 /**
+ * Normalize & validate raw feedback value against nominal frames-per-microframe.
+ * Some UAC2 DACs (e.g. iBasso DC03 Pro) report Q16.16 feedback in frames per 1 ms
+ * SOF frame (8x larger) instead of frames per 125 us microframe.
+ * Returns normalized fpmf if within +/-2% of nominal, or 0.0 if invalid.
+ */
+static double normalizeFeedbackFpmf(double rawFpmf, double nominalFpmf) {
+    if (rawFpmf <= 0.0 || nominalFpmf <= 0.0) return 0.0;
+
+    // Handle 1ms-frame feedback quirk (8 microframes per 1ms)
+    if (rawFpmf > nominalFpmf * 4.0) {
+        rawFpmf /= 8.0;
+    }
+
+    if (rawFpmf > nominalFpmf * 0.98 && rawFpmf < nominalFpmf * 1.02) {
+        return rawFpmf;
+    }
+    return 0.0;
+}
+
+/**
  * Process a completed feedback URB: parse the DAC's clock rate and
  * update calibratedFpmf for real-time clock tracking.
  */
@@ -202,16 +222,16 @@ static void handleFeedbackCompletion(UsbAudioContext *ctx) {
     if (ctx->feedbackUrb->iso_frame_desc[0].actual_length >= 4) {
         uint8_t *fb = ctx->feedbackBuffer;
         uint32_t raw = fb[0] | (fb[1] << 8) | (fb[2] << 16) | (fb[3] << 24);
-        double newFpmf = raw / 65536.0;
-
-        // Sanity check: feedback should be within ±1% of nominal
+        double rawFpmf = raw / 65536.0;
         double nominal = ctx->sampleRate / 8000.0;
-        if (newFpmf > nominal * 0.99 && newFpmf < nominal * 1.01) {
-            ctx->calibratedFpmf = newFpmf;
+        double validFpmf = normalizeFeedbackFpmf(rawFpmf, nominal);
+
+        if (validFpmf > 0.0) {
+            ctx->calibratedFpmf = validFpmf;
             // Log only every 10000th feedback — logging in the audio path is expensive
             if (g_feedbackCount % 10000 == 0) {
-                LOGI("Feedback #%lld: fpmf=%.4f (%.1f Hz)",
-                     (long long)g_feedbackCount, newFpmf, newFpmf * 8000.0);
+                LOGI("Feedback #%lld: fpmf=%.4f (%.1f Hz, raw=%.4f)",
+                     (long long)g_feedbackCount, validFpmf, validFpmf * 8000.0, rawFpmf);
             }
         }
     }
@@ -486,13 +506,15 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioStart(
     ctx->calibratedFpmf = nominalFpmf;
 
     if (ctx->endpointFeedback > 0) {
-        double fb = readFeedback(ctx->fd, ctx->endpointFeedback);
-        if (fb > 0) {
-            ctx->calibratedFpmf = fb;
-            LOGI("Start: initial feedback=%.4f fpmf (%.1f Hz), nominal=%.4f (%.1f Hz)",
-                 fb, fb * 8000.0, nominalFpmf, nominalFpmf * 8000.0);
+        double rawFb = readFeedback(ctx->fd, ctx->endpointFeedback);
+        double validFb = normalizeFeedbackFpmf(rawFb, nominalFpmf);
+        if (validFb > 0.0) {
+            ctx->calibratedFpmf = validFb;
+            LOGI("Start: initial feedback=%.4f fpmf (%.1f Hz, raw=%.4f), nominal=%.4f (%.1f Hz)",
+                 validFb, validFb * 8000.0, rawFb, nominalFpmf, nominalFpmf * 8000.0);
         } else {
-            LOGW("Start: feedback not responding, using nominal %.4f fpmf", nominalFpmf);
+            LOGW("Start: feedback invalid/unresponsive (raw=%.4f), using nominal %.4f fpmf",
+                 rawFb, nominalFpmf);
         }
 
         // Start continuous feedback: submit a feedback URB that will be
