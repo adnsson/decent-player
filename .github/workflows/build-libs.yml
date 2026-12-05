@@ -1,55 +1,41 @@
 name: Build USB Audio AAR
 
 on:
-  workflow_dispatch:
   push:
+    branches: [ main ]
     paths:
-      - 'libs/**/*.cpp'
-      - 'libs/**/*.h'
-      - 'libs/**/*.kt'
-      - '.github/workflows/**'
+      - 'libs/**'
+      - '.github/workflows/build-libs.yml'
+  workflow_dispatch:
 
 jobs:
   build-aar:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-      - name: Fetch xiph/flac source if missing
-        run: |
-          FLAC_DIR="libs/decent-media3-decoder-flac/src/main/jni/libflac"
-          if [ ! -f "$FLAC_DIR/CMakeLists.txt" ]; then
-            rm -rf "$FLAC_DIR"
-            git clone --depth 1 https://github.com/xiph/flac.git "$FLAC_DIR"
-          fi
-
-      - name: Set up JDK 21
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          java-version: '21'
+          java-version: '17'
           distribution: 'temurin'
-
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platforms;android-36 build-tools;36.0.0 ndk;29.0.14206865 cmake;3.22.1'
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build USB Audio Release AAR Only
+      - name: Build USB Audio Release AARs
         working-directory: libs
         run: |
           chmod +x gradlew
-          ./gradlew :decent-usb-audio-driver:bundleReleaseAar --stacktrace
+          ./gradlew :decent-usb-audio-driver:bundleReleaseAar :decent-usb-audio-wrapper-media3:bundleReleaseAar --stacktrace
 
-      - name: Upload AAR Artifact
+      - name: Upload AAR Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: decent-usb-audio-aar
-          path: 'libs/decent-usb-audio-driver/build/outputs/aar/*-release.aar'
+          path: |
+            libs/decent-usb-audio-driver/build/outputs/aar/*-release.aar
+            libs/decent-usb-audio-wrapper-media3/build/outputs/aar/*-release.aar
           if-no-files-found: error
+          
