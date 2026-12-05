@@ -23,20 +23,20 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Setup Android SDK & NDK 29
+      - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-36 build-tools;36.0.0 ndk;29.0.14206865 cmake;3.22.1'
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Build Release AAR
-        run: ./gradlew bundleReleaseAar
+        run: gradle assembleRelease --stacktrace
 
       - name: Upload AAR Artifact
         uses: actions/upload-artifact@v4
         with:
           name: decent-usb-audio-aar
-          path: '**/build/outputs/aar/*-release.aar'
+          path: '**/build/outputs/aar/*.aar'
           if-no-files-found: error
