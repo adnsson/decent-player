@@ -31,15 +31,15 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Release AARs
+      - name: Build USB Audio Release AAR Only
         working-directory: libs
         run: |
           chmod +x gradlew
-          ./gradlew bundleReleaseAar --stacktrace
+          ./gradlew :decent-usb-audio-driver:bundleReleaseAar --stacktrace
 
       - name: Upload AAR Artifact
         uses: actions/upload-artifact@v4
         with:
           name: decent-usb-audio-aar
-          path: 'libs/**/build/outputs/aar/*-release.aar'
+          path: 'libs/decent-usb-audio-driver/build/outputs/aar/*-release.aar'
           if-no-files-found: error
