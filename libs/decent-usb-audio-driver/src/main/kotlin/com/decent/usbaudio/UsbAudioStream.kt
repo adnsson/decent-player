@@ -97,6 +97,14 @@ class UsbAudioStream(
     }
 
     /**
+     * Set software digital volume gain (0.0f = mute, 1.0f = 100% bit-perfect bypass).
+     */
+    fun setSoftwareGain(gain: Float) {
+        if (nativeHandle == 0L) return
+        nativeSetSoftwareGain(nativeHandle, gain.coerceIn(0f, 1f))
+    }
+
+    /**
      * Start the USB audio stream. The pipeline fills naturally with
      * data from subsequent [write] calls.
      */
@@ -193,6 +201,7 @@ class UsbAudioStream(
 
     private external fun nativeUsbAudioSetAltSetting(handle: Long, altSetting: Int): Boolean
     private external fun nativeUsbAudioSetSampleRate(handle: Long, sampleRateHz: Int, clockSourceId: Int): Boolean
+    private external fun nativeSetSoftwareGain(handle: Long, gain: Float)
     private external fun nativeUsbAudioStart(handle: Long): Boolean
     private external fun nativeUsbAudioWrite(handle: Long, pcmBuffer: FloatArray)
     private external fun nativeUsbAudioWriteRaw(handle: Long, pcmBuffer: ByteArray, inputBitDepth: Int)
