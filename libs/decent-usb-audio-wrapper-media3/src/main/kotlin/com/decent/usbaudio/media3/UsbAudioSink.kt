@@ -46,6 +46,12 @@ class UsbAudioSink(
     var isNativeEngineActive: Boolean = false
         private set
 
+    /** True when USB DAC is actively receiving audio stream (via Native FLAC engine or ExoPlayer UsbStreamingThread). */
+    val isUsbOutputActive: Boolean
+        get() = config.bitPerfectEnabled &&
+            usbAudioStream?.isAlive == true &&
+            (nativeEngine?.isRunning == true || usbStreamingThread != null)
+
     /** File path of the current track. Set internally by [PlayerIntegrationListener]
      *  from the MediaItem URI. When non-null and pointing to a FLAC file, the native
      *  audio engine is used. For HTTP URIs, this is null (ExoPlayer pipeline fallback). */
