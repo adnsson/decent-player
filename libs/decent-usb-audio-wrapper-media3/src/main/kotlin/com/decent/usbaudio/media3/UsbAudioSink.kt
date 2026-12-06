@@ -113,6 +113,7 @@ class UsbAudioSink(
 
     private var usbStartMediaTimeUs: Long = 0L
     private var usbStartMediaTimeNeedsInit: Boolean = true
+    private var usbStartFramesWritten: Long = 0L
     private var handledEndOfStream: Boolean = false
 
     private var windowOffsetUs: Long = -1L
@@ -157,6 +158,8 @@ class UsbAudioSink(
             nativeEngine = null
             isNativeEngineActive = false
             activeEnginePath = null
+            windowOffsetUs = -1L
+            usbStartMediaTimeNeedsInit = true
             Log.i(TAG, "configure: destroyed old engine")
         }
 
@@ -208,6 +211,7 @@ class UsbAudioSink(
 
             if (usbStartMediaTimeNeedsInit) {
                 usbStartMediaTimeUs = maxOf(0L, presentationTimeUs)
+                usbStartFramesWritten = stream.framesWritten
                 usbStartMediaTimeNeedsInit = false
                 if (windowOffsetUs < 0) {
                     windowOffsetUs = presentationTimeUs - initialPlayerPositionUs
@@ -323,9 +327,10 @@ class UsbAudioSink(
 
             if (streamAlive) {
                 if (usbStartMediaTimeNeedsInit) return AudioSink.CURRENT_POSITION_NOT_SET
-                val frames = usbAudioStream?.framesWritten ?: 0L
+                val totalFrames = usbAudioStream?.framesWritten ?: 0L
+                val trackFrames = (totalFrames - usbStartFramesWritten).coerceAtLeast(0L)
                 return if (currentSampleRate > 0) {
-                    usbStartMediaTimeUs + frames * C.MICROS_PER_SECOND / currentSampleRate
+                    usbStartMediaTimeUs + trackFrames * C.MICROS_PER_SECOND / currentSampleRate
                 } else AudioSink.CURRENT_POSITION_NOT_SET
             }
         }
@@ -382,6 +387,8 @@ class UsbAudioSink(
         super.flush()
         usbStreamingThread?.flush()
         usbAudioStream?.flush()
+        usbStartFramesWritten = usbAudioStream?.framesWritten ?: 0L
+        windowOffsetUs = -1L
         usbStartMediaTimeNeedsInit = true
         handledEndOfStream = false
         if (nativeEngine?.isRunning == true) {
@@ -403,6 +410,7 @@ class UsbAudioSink(
     private fun configureUsbBitPerfect(sampleRate: Int, channelCount: Int, encoding: Int) {
         if (sampleRate == currentSampleRate && channelCount == currentChannelCount
             && usbAudioStream?.isAlive == true) {
+            usbStartFramesWritten = usbAudioStream?.framesWritten ?: 0L
             Log.d(TAG, "USB stream cached for rate=$sampleRate ch=$channelCount — reusing")
             return
         }
@@ -500,6 +508,7 @@ class UsbAudioSink(
         }
 
         usbAudioStream = stream
+        usbStartFramesWritten = 0L
         currentSampleRate = sampleRate
         currentChannelCount = channelCount
         muteDelegateIfNeeded()
@@ -562,6 +571,7 @@ class UsbAudioSink(
         usbAudioStream = null
         currentSampleRate = 0
         currentChannelCount = 0
+        usbStartFramesWritten = 0L
 
         stream.stop()
 
@@ -645,12 +655,37 @@ class UsbAudioSink(
     @Volatile
     private var initialPlayerPositionUs: Long = 0L
 
+    @Volatile
+    private var pendingDiscontinuityPositionUs: Long = -1L
+
     private inner class PlayerIntegrationListener : Player.Listener {
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+            ) {
+                val targetUs = newPosition.positionMs.coerceAtLeast(0L) * 1000L
+                pendingDiscontinuityPositionUs = targetUs
+                initialPlayerPositionUs = targetUs
+            }
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (mediaItem == null) return
 
-            initialPlayerPositionUs = (attachedPlayer?.currentPosition ?: 0L) * 1000L
-            Log.i(TAG, "onMediaItemTransition: initialPlayerPos=${initialPlayerPositionUs / 1000}ms")
+            val pending = pendingDiscontinuityPositionUs
+            pendingDiscontinuityPositionUs = -1L
+
+            initialPlayerPositionUs = when {
+                pending >= 0L -> pending
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ->
+                    (attachedPlayer?.currentPosition ?: 0L).coerceAtLeast(0L) * 1000L
+                else -> 0L
+            }
+            Log.i(TAG, "onMediaItemTransition: reason=$reason initialPlayerPos=${initialPlayerPositionUs / 1000}ms")
 
             val uri = mediaItem.localConfiguration?.uri
 
