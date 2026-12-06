@@ -434,6 +434,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioCreate(
     ctx->bytesPerFrame = (bits / 8) * ch;
     ctx->maxPacketSize = maxPkt;
     ctx->running.store(false);
+    ctx->softwareGain.store(1.0f);
     ctx->transferBuffer = nullptr;
     ctx->transferBufferCapacity = 0;
     ctx->framesWritten = 0;
@@ -653,6 +654,16 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeGetFramesWritten(
     return (jlong)ctx->framesWritten;
 }
 
+JNIEXPORT void JNICALL
+Java_com_decent_usbaudio_UsbAudioStream_nativeSetSoftwareGain(
+        JNIEnv *, jobject, jlong h, jfloat gain) {
+    auto *ctx = reinterpret_cast<UsbAudioContext *>(h);
+    if (!ctx) return;
+    if (gain < 0.0f) gain = 0.0f;
+    if (gain > 1.0f) gain = 1.0f;
+    ctx->softwareGain.store(gain, std::memory_order_relaxed);
+}
+
 JNIEXPORT jint JNICALL
 Java_com_decent_usbaudio_UsbAudioStream_nativeUsbReset(
         JNIEnv *, jclass, jint fd) {
@@ -695,6 +706,48 @@ void padInt24ToInt32(const uint8_t *src, uint8_t *dst, int numSamples) {
         int32_t s = src[i*3] | (src[i*3+1] << 8) | (src[i*3+2] << 16);
         if (s & 0x800000) s |= 0xFF000000;  // sign-extend from 24 to 32 bits
         out[i] = s << 8;  // shift to fill 32-bit range
+    }
+}
+
+// ── Software gain attenuation (in-place on URB buffer, zero malloc) ──
+
+static inline void applySoftwareGainInPlace(uint8_t *buf, int byteLen, int bitDepth, float gain) {
+    if (gain >= 0.9999f) return; // Bypass 100% bit-perfect saat volume 100%
+    if (gain <= 0.00001f) {
+        memset(buf, 0, byteLen);
+        return;
+    }
+
+    if (bitDepth == 16) {
+        auto *samples = reinterpret_cast<int16_t *>(buf);
+        int count = byteLen / 2;
+        for (int i = 0; i < count; i++) {
+            float v = samples[i] * gain;
+            if (v > 32767.0f) v = 32767.0f;
+            if (v < -32768.0f) v = -32768.0f;
+            samples[i] = static_cast<int16_t>(v);
+        }
+    } else if (bitDepth == 24) {
+        for (int i = 0; i + 2 < byteLen; i += 3) {
+            int32_t s = buf[i] | (buf[i + 1] << 8) | (static_cast<int8_t>(buf[i + 2]) << 16);
+            float v = s * gain;
+            if (v > 8388607.0f) v = 8388607.0f;
+            if (v < -8388608.0f) v = -8388608.0f;
+            int32_t out = static_cast<int32_t>(v);
+            buf[i]     = out & 0xFF;
+            buf[i + 1] = (out >> 8) & 0xFF;
+            buf[i + 2] = (out >> 16) & 0xFF;
+        }
+    } else if (bitDepth == 32) {
+        auto *samples = reinterpret_cast<int32_t *>(buf);
+        int count = byteLen / 4;
+        double dGain = static_cast<double>(gain);
+        for (int i = 0; i < count; i++) {
+            double v = static_cast<double>(samples[i]) * dGain;
+            if (v > 2147483647.0) v = 2147483647.0;
+            if (v < -2147483648.0) v = -2147483648.0;
+            samples[i] = static_cast<int32_t>(v);
+        }
     }
 }
 
@@ -784,6 +837,7 @@ void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalByte
 
         UrbSlot *slot = &ctx->ring[ctx->submitIdx];
         memcpy(slot->buffer, data + offset, urbBytes);
+        applySoftwareGainInPlace(slot->buffer, urbBytes, ctx->bitDepth, ctx->softwareGain.load(std::memory_order_relaxed));
 
         if (submitRingUrb(ctx, pktSizes, numPackets, urbBytes) < 0) {
             LOGE("submitPcmToUrbs: submit failed, stopping stream");
