@@ -23,6 +23,7 @@ import com.decent.usbaudio.UsbAudioDevice
 import com.decent.usbaudio.UsbAudioStream
 import java.io.File
 import java.nio.ByteBuffer
+import kotlin.math.pow
 
 /**
  * ExoPlayer [androidx.media3.exoplayer.audio.AudioSink] that sends PCM directly
@@ -51,6 +52,33 @@ class UsbAudioSink(
         get() = config.bitPerfectEnabled &&
             usbAudioStream?.isAlive == true &&
             (nativeEngine?.isRunning == true || usbStreamingThread != null)
+
+    /** Current USB DAC volume percentage (0..100). */
+    @Volatile
+    var dacVolumePercent: Int = 100
+        private set
+
+    /** True when audio path is bit-perfect (hardware volume is used, or software volume is at 100%). */
+    val isTrueBitPerfect: Boolean
+        get() = isUsbOutputActive && (usbAudioDevice.hasHardwareVolume || dacVolumePercent == 100)
+
+    fun setDacVolume(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        dacVolumePercent = clamped
+        val stream = usbAudioStream ?: return
+
+        if (usbAudioDevice.hasHardwareVolume && usbAudioDevice.setHardwareVolume(clamped)) {
+            stream.setSoftwareGain(1.0f)
+        } else {
+            stream.setSoftwareGain(stepToLogGain(clamped))
+        }
+    }
+
+    private fun stepToLogGain(percent: Int): Float {
+        if (percent <= 0) return 0f
+        if (percent >= 100) return 1f
+        return (percent / 100.0).pow(2.5).toFloat()
+    }
 
     /** File path of the current track. Set internally by [PlayerIntegrationListener]
      *  from the MediaItem URI. When non-null and pointing to a FLAC file, the native
@@ -518,6 +546,7 @@ class UsbAudioSink(
         currentSampleRate = sampleRate
         currentChannelCount = channelCount
         muteDelegateIfNeeded()
+        setDacVolume(dacVolumePercent)
 
         startNativeEngineIfFlac(stream)
 
