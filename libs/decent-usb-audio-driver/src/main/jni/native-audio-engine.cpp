@@ -237,6 +237,9 @@ struct NativeAudioEngine {
     std::atomic<bool> running;
     std::atomic<bool> paused;
 
+    // Software volume for DACs without hardware volume. 1.0 = bypass (bit-perfect).
+    std::atomic<float> gain;
+
     // Position tracking
     std::atomic<int64_t> framesDecoded;
     int64_t seekTargetSampleIndex;  // -1 = no seek pending
@@ -248,6 +251,41 @@ struct NativeAudioEngine {
     size_t pcmBufferSize;
     size_t convertBufferSize;
 };
+
+// ── Software gain (digital attenuation) ─────────────────────────────
+
+/**
+ * In-place linear gain on little-endian integer PCM (16-bit, packed 24-bit or 32-bit).
+ * Q16 fixed point with rounding; only called when gain < 1.0 so the bypass path stays untouched.
+ */
+static void applyGainInPlace(uint8_t *data, int bytes, int bitDepth, float gain) {
+    if (gain <= 0.0f) {
+        memset(data, 0, (size_t)bytes);
+        return;
+    }
+    const int64_t g = (int64_t)(gain * 65536.0f);
+    if (bitDepth == 16) {
+        auto *p = reinterpret_cast<int16_t *>(data);
+        for (int i = 0, n = bytes / 2; i < n; i++) {
+            p[i] = (int16_t)(((int64_t)p[i] * g + 32768) >> 16);
+        }
+    } else if (bitDepth == 24) {
+        for (int i = 0, n = bytes / 3; i < n; i++) {
+            uint8_t *s = data + i * 3;
+            int32_t v = s[0] | (s[1] << 8) | (s[2] << 16);
+            if (v & 0x800000) v |= (int32_t)0xFF000000;
+            v = (int32_t)(((int64_t)v * g + 32768) >> 16);
+            s[0] = (uint8_t)(v & 0xFF);
+            s[1] = (uint8_t)((v >> 8) & 0xFF);
+            s[2] = (uint8_t)((v >> 16) & 0xFF);
+        }
+    } else if (bitDepth == 32) {
+        auto *p = reinterpret_cast<int32_t *>(data);
+        for (int i = 0, n = bytes / 4; i < n; i++) {
+            p[i] = (int32_t)(((int64_t)p[i] * g + 32768) >> 16);
+        }
+    }
+}
 
 static void *decodeThreadFunc(void *arg) {
     auto *engine = static_cast<NativeAudioEngine *>(arg);
@@ -338,6 +376,13 @@ static void *decodeThreadFunc(void *arg) {
             break;
         }
 
+        // Digital attenuation for DACs without hardware volume (gain == 1.0 → bit-perfect, untouched).
+        // usbData is either pcmBuffer or convertBuffer: both are scratch buffers rewritten every frame.
+        const float g = engine->gain.load(std::memory_order_relaxed);
+        if (g < 1.0f) {
+            applyGainInPlace(const_cast<uint8_t *>(usbData), usbBytes, engine->dacBitDepth, g);
+        }
+
         // Check running before USB submit (allows quick exit on stop)
         if (!engine->running.load()) break;
 
@@ -412,6 +457,7 @@ Java_com_decent_usbaudio_NativeAudioEngine_nativeCreateFromFd(
     engine->dacBitDepth = usbCtx->bitDepth;
     engine->running.store(false);
     engine->paused.store(false);
+    engine->gain.store(1.0f);
     engine->framesDecoded.store(0);
     engine->seekTargetSampleIndex = -1;
     engine->seekPending.store(false);
@@ -463,6 +509,13 @@ Java_com_decent_usbaudio_NativeAudioEngine_nativeStart(
 
     LOGI("Engine started");
     return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_decent_usbaudio_NativeAudioEngine_nativeSetGain(
+        JNIEnv *, jobject, jlong handle, jfloat gain) {
+    auto *engine = reinterpret_cast<NativeAudioEngine *>(handle);
+    if (engine) engine->gain.store(gain < 0.0f ? 0.0f : (gain > 1.0f ? 1.0f : gain));
 }
 
 JNIEXPORT void JNICALL
