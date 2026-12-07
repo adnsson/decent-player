@@ -87,7 +87,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"MODULE_DIR={os.path.abspath(module_dir)}\n")
           EOF
-
+          
       - name: Build FFmpeg native libraries (arm64-v8a)
         run: |
           RESOLVED_NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/"* 2>/dev/null | sort -V | tail -n 1)}}"
@@ -125,14 +125,26 @@ jobs:
                   "--disable-demuxers --enable-demuxer=ape,aiff,dsf,asf,flac,mov,ogg,matroska,mp3,wav,wv,tta,tak"
               )
 
-          # 2. Hapus ABI selain arm64-v8a beserta tanda kutipnya agar tidak menyisakan argumen kosong ""
-          content = re.sub(r'["\']?\b(armeabi-v7a|x86_64|x86|riscv64)\b["\']?', '', content)
-
-          # 3. Lewati pemanggilan ./configure jika --arch tidak terisi
-          content = content.replace(
-              "./configure \\",
-              '[ -z "${ARCH:-}" ] && [ -z "${HOST_ARCH:-}" ] && { echo "Skipping empty arch"; } || ./configure \\'
+          # 2. Bungkus setiap pemanggilan ./configure agar hanya mengeksekusi target arm64-v8a / aarch64
+          wrapper_fn = '''run_configure_arm64_only() {
+            case "$*" in
+              *arm64-v8a*|*aarch64*)
+                ./configure "$@"
+                ;;
+              *)
+                echo "Melewati ABI non-arm64"
+                return 1
+                ;;
+            esac
+          }
+          '''
+          content = content.replace("./configure \\", "run_configure_arm64_only \\")
+          content = re.sub(
+              r'(make\s+-j\$\{?JOBS\}?[^\n]*\nmake\s+install)',
+              r'if [ $? -eq 0 ]; then\n\1\nfi',
+              content
           )
+          content = content.replace("#!/bin/bash", "#!/bin/bash\n" + wrapper_fn, 1)
 
           with open(script_path, "w") as f:
               f.write(content)
@@ -153,6 +165,7 @@ jobs:
 
           chmod +x "$BUILD_SCRIPT"
           "$BUILD_SCRIPT" "$(pwd)/.." "${RESOLVED_NDK}" "linux-x86_64" 24 "${DECODERS[@]}"
+
 
       - name: Assemble AAR & sisakan arm64-v8a
         working-directory: media3
