@@ -1,4 +1,4 @@
-name: Build Jellyfin FFmpeg AAR (arm64)
+name: Build Jellyfin FFmpeg AAR
 
 on:
   workflow_dispatch:
@@ -87,8 +87,8 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"MODULE_DIR={os.path.abspath(module_dir)}\n")
           EOF
-          
-      - name: Build FFmpeg native libraries (arm64-v8a)
+
+      - name: Build FFmpeg native libraries (semua ABI)
         run: |
           RESOLVED_NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/"* 2>/dev/null | sort -V | tail -n 1)}}"
           echo "Using NDK: ${RESOLVED_NDK}"
@@ -109,7 +109,7 @@ jobs:
           echo "Build script ditemukan: $BUILD_SCRIPT"
 
           python3 - << 'EOF'
-          import glob, re
+          import glob
 
           scripts = glob.glob("*.sh")
           assert scripts, "Script build FFmpeg tidak ditemukan!"
@@ -118,37 +118,15 @@ jobs:
           with open(script_path, "r") as f:
               content = f.read()
 
-          # 1. Aktifkan demuxer APE, AIFF, DSF, ASF (WMA), dan format lossless lainnya
           if "--disable-demuxers" in content:
               content = content.replace(
                   "--disable-demuxers",
                   "--disable-demuxers --enable-demuxer=ape,aiff,dsf,asf,flac,mov,ogg,matroska,mp3,wav,wv,tta,tak"
               )
 
-          # 2. Bungkus setiap pemanggilan ./configure agar hanya mengeksekusi target arm64-v8a / aarch64
-          wrapper_fn = '''run_configure_arm64_only() {
-            case "$*" in
-              *arm64-v8a*|*aarch64*)
-                ./configure "$@"
-                ;;
-              *)
-                echo "Melewati ABI non-arm64"
-                return 1
-                ;;
-            esac
-          }
-          '''
-          content = content.replace("./configure \\", "run_configure_arm64_only \\")
-          content = re.sub(
-              r'(make\s+-j\$\{?JOBS\}?[^\n]*\nmake\s+install)',
-              r'if [ $? -eq 0 ]; then\n\1\nfi',
-              content
-          )
-          content = content.replace("#!/bin/bash", "#!/bin/bash\n" + wrapper_fn, 1)
-
           with open(script_path, "w") as f:
               f.write(content)
-          print("Berhasil konfigurasi ABI arm64-v8a & demuxers di", script_path)
+          print("Berhasil menambahkan demuxer di", script_path)
           EOF
 
           DECODERS=(
@@ -166,8 +144,7 @@ jobs:
           chmod +x "$BUILD_SCRIPT"
           "$BUILD_SCRIPT" "$(pwd)/.." "${RESOLVED_NDK}" "linux-x86_64" 24 "${DECODERS[@]}"
 
-
-            - name: Assemble AAR
+      - name: Assemble AAR
         working-directory: media3
         run: |
           chmod +x ./gradlew
@@ -187,9 +164,42 @@ jobs:
           unzip -l "$OUT_AAR" | grep -E "jni/|\.so"
           ls -lh "$OUT_AAR"
 
+      - name: Cek semua codec, PCM BE, & demuxer di libffmpegJNI.so
+        run: |
+          OUT_AAR=$(ls out/*.aar | head -n 1)
+          unzip -j "$OUT_AAR" "jni/arm64-v8a/libffmpegJNI.so" -d tmp_check/
 
-      - name: Upload AAR (arm64-v8a)
+          echo "=== 1. Daftar Simbol Decoder FFmpeg (ff_*_decoder) ==="
+          nm -D --defined-only tmp_check/libffmpegJNI.so 2>/dev/null | grep -oE 'ff_[a-zA-Z0-9_]+_decoder' | sort -u || true
+
+          echo ""
+          echo "=== 2. Daftar Simbol Demuxer FFmpeg (ff_*_demuxer) ==="
+          nm -D --defined-only tmp_check/libffmpegJNI.so 2>/dev/null | grep -oE 'ff_[a-zA-Z0-9_]+_demuxer' | sort -u || true
+
+          echo ""
+          echo "=== 3. Verifikasi Codec Audio Populer, AIFF PCM-BE, & DSD ==="
+          STRINGS_OUT=$(strings tmp_check/libffmpegJNI.so)
+          CODECS=(
+            flac alac opus vorbis mp3 aac aac_latm
+            ac3 eac3 dca mlp truehd
+            ape wavpack tta tak
+            wmav1 wmav2 wmapro wmavoice wmalossless
+            pcm_s16le pcm_s24le pcm_s32le pcm_f32le
+            pcm_s16be pcm_s24be pcm_s32be pcm_f32be pcm_f64be
+            dsd_lsbf dsd_msbf dsd_lsbf_planar dsd_msbf_planar
+          )
+
+          for codec in "${CODECS[@]}"; do
+            if echo "$STRINGS_OUT" | grep -qx "$codec"; then
+              echo "[ADA]   $codec"
+            else
+              echo "[TIDAK] $codec"
+            fi
+          done
+
+      - name: Upload AAR
         uses: actions/upload-artifact@v4
         with:
-          name: jellyfin-ffmpeg-arm64-aar
+          name: jellyfin-ffmpeg-aar
           path: out/*.aar
+          
