@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Tentukan versi/tag Jellyfin Media3
+            - name: Tentukan versi/tag Jellyfin Media3
         id: meta
         run: |
           REPO_URL="https://github.com/jellyfin/jellyfin-androidx-media.git"
@@ -21,22 +22,27 @@ jobs:
           if [ -n "$INPUT_VER" ]; then
             TAG="$INPUT_VER"
           else
-            TAGS=$(git ls-remote --tags "$REPO_URL" | awk -F/ '{print $3}' | grep -v '\^{}')
-            # Prioritaskan tag 1.9.x agar cocok dengan Media3 1.9.3
-            TAG=$(echo "$TAGS" | grep -E '^1\.9\.' | sort -V | tail -n1 || true)
+            TAGS=$(git ls-remote --tags "$REPO_URL" | awk -F/ '{print $3}' | grep -v '\^{}' || true)
+            # Cocokkan tag 1.9.x (dengan atau tanpa awalan 'v', mis. 1.9.3+1 atau v1.9.3+1)
+            TAG=$(echo "$TAGS" | grep -E '^v?1\.9\.' | sort -V | tail -n1 || true)
             if [ -z "$TAG" ]; then
-              TAG=$(echo "$TAGS" | grep -E '^[0-9]+\.[0-9]+' | sort -V | tail -n1 || echo "main")
+              TAG=$(echo "$TAGS" | grep -E '^v?[0-9]+\.[0-9]+' | sort -V | tail -n1 || true)
             fi
           fi
 
           echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Tag/branch terpilih: $TAG"
+          echo "Tag/branch terpilih: '${TAG:-default-branch}'"
 
-      - name: Set up JDK 17 & Gradle
-        uses: actions/setup-java@v4
-        with:
-          distribution: "temurin"
-          java-version: "17"
+      - name: Clone Jellyfin AndroidX Media3
+        run: |
+          REPO_URL="https://github.com/jellyfin/jellyfin-androidx-media.git"
+          TAG="${{ steps.meta.outputs.TAG }}"
+          if [ -n "$TAG" ]; then
+            git clone --depth 1 --branch "$TAG" "$REPO_URL" media3 || git clone --depth 1 "$REPO_URL" media3
+          else
+            git clone --depth 1 "$REPO_URL" media3
+          fi
+
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
