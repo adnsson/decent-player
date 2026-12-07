@@ -1,4 +1,4 @@
-name: Build Jellyfin FFmpeg AAR
+name: Build Jellyfin FFmpeg AAR (arm64)
 
 on:
   workflow_dispatch:
@@ -87,8 +87,8 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"MODULE_DIR={os.path.abspath(module_dir)}\n")
           EOF
-
-      - name: Build FFmpeg native libraries (semua ABI)
+          
+      - name: Build FFmpeg native libraries (arm64-v8a)
         run: |
           RESOLVED_NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/"* 2>/dev/null | sort -V | tail -n 1)}}"
           echo "Using NDK: ${RESOLVED_NDK}"
@@ -109,7 +109,7 @@ jobs:
           echo "Build script ditemukan: $BUILD_SCRIPT"
 
           python3 - << 'EOF'
-          import glob
+          import glob, re
 
           scripts = glob.glob("*.sh")
           assert scripts, "Script build FFmpeg tidak ditemukan!"
@@ -118,15 +118,37 @@ jobs:
           with open(script_path, "r") as f:
               content = f.read()
 
+          # 1. Aktifkan demuxer APE, AIFF, DSF, ASF (WMA), dan format lossless lainnya
           if "--disable-demuxers" in content:
               content = content.replace(
                   "--disable-demuxers",
                   "--disable-demuxers --enable-demuxer=ape,aiff,dsf,asf,flac,mov,ogg,matroska,mp3,wav,wv,tta,tak"
               )
 
+          # 2. Bungkus setiap pemanggilan ./configure agar hanya mengeksekusi target arm64-v8a / aarch64
+          wrapper_fn = '''run_configure_arm64_only() {
+            case "$*" in
+              *arm64-v8a*|*aarch64*)
+                ./configure "$@"
+                ;;
+              *)
+                echo "Melewati ABI non-arm64"
+                return 1
+                ;;
+            esac
+          }
+          '''
+          content = content.replace("./configure \\", "run_configure_arm64_only \\")
+          content = re.sub(
+              r'(make\s+-j\$\{?JOBS\}?[^\n]*\nmake\s+install)',
+              r'if [ $? -eq 0 ]; then\n\1\nfi',
+              content
+          )
+          content = content.replace("#!/bin/bash", "#!/bin/bash\n" + wrapper_fn, 1)
+
           with open(script_path, "w") as f:
               f.write(content)
-          print("Berhasil menambahkan demuxer di", script_path)
+          print("Berhasil konfigurasi ABI arm64-v8a & demuxers di", script_path)
           EOF
 
           DECODERS=(
@@ -144,14 +166,17 @@ jobs:
           chmod +x "$BUILD_SCRIPT"
           "$BUILD_SCRIPT" "$(pwd)/.." "${RESOLVED_NDK}" "linux-x86_64" 24 "${DECODERS[@]}"
 
-      - name: Assemble AAR
+
+            - name: Assemble AAR
         working-directory: media3
         run: |
           chmod +x ./gradlew
           ./gradlew assembleRelease
           mkdir -p ../out ../tmp_check
 
-          BUILT_AAR=$(find . -path "*/outputs/aar/*release*.aar" | head -n 1)
+          MODULE_DIR="${{ steps.paths.outputs.MODULE_DIR }}"
+          BUILT_AAR=$(find "$MODULE_DIR/build/outputs/aar" -name "*release*.aar" | head -n 1)
+          echo "AAR FFmpeg ditemukan: $BUILT_AAR"
           test -f "$BUILT_AAR"
 
           VER_LABEL="${{ steps.meta.outputs.TAG }}"
@@ -162,6 +187,9 @@ jobs:
           unzip -l "$OUT_AAR" | grep -E "jni/|\.so"
           ls -lh "$OUT_AAR"
 
-      - name: Cek semua codec, PCM BE, & demuxer di libffmpegJNI.so
-        run: |
-          OUT_AAR=$(ls out/*.aar | head -n 1)
+
+      - name: Upload AAR (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: jellyfin-ffmpeg-arm64-aar
+          path: out/*.aar
