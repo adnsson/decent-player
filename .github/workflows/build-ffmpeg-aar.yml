@@ -125,8 +125,14 @@ jobs:
                   "--disable-demuxers --enable-demuxer=ape,aiff,dsf,asf,flac,mov,ogg,matroska,mp3,wav,wv,tta,tak"
               )
 
-          # 2. Hapus target ABI selain arm64-v8a (baik sebaris maupun multibaris)
-          content = re.sub(r'\b(armeabi-v7a|x86_64|x86)\b', '', content)
+          # 2. Hapus ABI selain arm64-v8a beserta tanda kutipnya agar tidak menyisakan argumen kosong ""
+          content = re.sub(r'["\']?\b(armeabi-v7a|x86_64|x86|riscv64)\b["\']?', '', content)
+
+          # 3. Lewati pemanggilan ./configure jika --arch tidak terisi
+          content = content.replace(
+              "./configure \\",
+              '[ -z "${ARCH:-}" ] && [ -z "${HOST_ARCH:-}" ] && { echo "Skipping empty arch"; } || ./configure \\'
+          )
 
           with open(script_path, "w") as f:
               f.write(content)
@@ -145,7 +151,6 @@ jobs:
             dsd_lsbf dsd_msbf dsd_lsbf_planar dsd_msbf_planar
           )
 
-          # Argumen ke-4 adalah Android API Level (24 = Android 7.0, aman untuk NDK r30 & Jetpack Compose)
           chmod +x "$BUILD_SCRIPT"
           "$BUILD_SCRIPT" "$(pwd)/.." "${RESOLVED_NDK}" "linux-x86_64" 24 "${DECODERS[@]}"
 
@@ -162,7 +167,7 @@ jobs:
           VER_LABEL="${{ steps.meta.outputs.TAG }}"
           OUT_AAR="../out/media3-ffmpeg-decoder-${VER_LABEL:-latest}-arm64.aar"
           cp "$BUILT_AAR" "$OUT_AAR"
-          zip -d "$OUT_AAR" 'jni/armeabi-v7a/*' 'jni/x86/*' 'jni/x86_64/*' || true
+          zip -d "$OUT_AAR" 'jni/armeabi-v7a/*' 'jni/x86/*' 'jni/x86_64/*' 'jni/riscv64/*' || true
 
           echo "=== Isi library native di dalam AAR ==="
           unzip -l "$OUT_AAR" | grep -E "jni/|\.so"
