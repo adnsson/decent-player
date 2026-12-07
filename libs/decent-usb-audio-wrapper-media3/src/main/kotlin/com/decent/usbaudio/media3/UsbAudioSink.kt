@@ -46,8 +46,16 @@ class UsbAudioSink(
     private val config: UsbAudioSinkConfig = UsbAudioSinkConfig()
 ) : ForwardingAudioSink(delegate) {
 
-    /** Source file bit depth (16, 24, 32). Auto-detected from NativeAudioEngine. */
+    /** Source file bit depth (16, 24, 32). Auto-detected from NativeAudioEngine or input Format. */
+    @Volatile
     private var trackBitDepth: Int = 0
+
+    private fun encodingToBitDepth(encoding: Int): Int = when (encoding) {
+        C.ENCODING_PCM_16BIT -> 16
+        C.ENCODING_PCM_24BIT -> 24
+        C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> 32
+        else -> 0
+    }
 
     /** True when the native engine is running. Read by [NativeEngineAwareLoadControl]
      *  to stop ExoPlayer from loading data (prevents SD card I/O contention).
@@ -71,6 +79,7 @@ class UsbAudioSink(
             nativeEngine = null
             isNativeEngineActive = false
             activeEnginePath = null
+            trackBitDepth = 0
             windowOffsetUs = -1L
             usbStartMediaTimeNeedsInit = true
             Log.i(TAG, "cleanupFinishedEngine: old engine cleared")
@@ -248,6 +257,7 @@ class UsbAudioSink(
             Log.i(TAG, "configure: destroyed old engine")
         }
 
+        trackBitDepth = encodingToBitDepth(currentEncoding)
         handleBufferCallCount = 0
         val sr = inputFormat.sampleRate.takeIf { it > 0 }
         val ch = inputFormat.channelCount.takeIf { it > 0 }
@@ -357,6 +367,7 @@ class UsbAudioSink(
                 nativeEngine = null
                 isNativeEngineActive = false
                 activeEnginePath = null
+                trackBitDepth = 0
                 windowOffsetUs = -1L
                 usbStartMediaTimeNeedsInit = true
                 // Return true for this buffer — next handleBuffer will create new engine
@@ -725,11 +736,12 @@ class UsbAudioSink(
         // Fallback: ExoPlayer pipeline via streaming thread
         // Start paused unless ExoPlayer is already playing: after prepare() while paused
         // ExoPlayer never calls pause(), so the thread would stream buffers to the DAC.
+        trackBitDepth = encodingToBitDepth(currentEncoding)
         usbStreamingThread = UsbStreamingThread(stream).also {
             it.gain = softwareGain()
             it.start(startPaused = !isPlaying)
         }
-        Log.i(TAG, "Using ExoPlayer pipeline (non-FLAC or engine failed)")
+        Log.i(TAG, "Using ExoPlayer pipeline (${trackBitDepth}-bit, non-FLAC or engine failed)")
     }
 
     // ── USB stream release ──────────────────────────────────────────
@@ -739,6 +751,7 @@ class UsbAudioSink(
         usbAudioStream = null
         currentSampleRate = 0
         currentChannelCount = 0
+        trackBitDepth = 0
         usbStartFramesWritten = 0L
 
         // Stop USB stream FIRST — sets ctx->running=false, which unblocks
