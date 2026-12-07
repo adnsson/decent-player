@@ -63,6 +63,14 @@ class NativeAudioEngine {
         if (handle != 0L) nativePause(handle)
     }
 
+    /**
+     * Linear software gain 0f..1f applied right before USB submission.
+     * 1f = bypass (bit-perfect). Safe to call at any time while the engine exists.
+     */
+    fun setGain(gain: Float) {
+        if (handle != 0L) nativeSetGain(handle, gain)
+    }
+
     /** Resume the decode loop after pause. */
     fun resume() {
         if (handle != 0L) nativeResume(handle)
@@ -117,6 +125,7 @@ class NativeAudioEngine {
     private external fun nativeStart(handle: Long): Boolean
     private external fun nativePause(handle: Long)
     private external fun nativeResume(handle: Long)
+    private external fun nativeSetGain(handle: Long, gain: Float)
     private external fun nativeSeek(handle: Long, positionUs: Long): Boolean
     private external fun nativeStop(handle: Long)
     private external fun nativeDestroy(handle: Long)
