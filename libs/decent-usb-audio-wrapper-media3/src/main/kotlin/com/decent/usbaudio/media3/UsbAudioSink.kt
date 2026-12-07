@@ -100,16 +100,19 @@ class UsbAudioSink(
                 activeEnginePath = null
             }
             if (nativeEngine == null) {
-                windowOffsetUs = -1L
-                usbStartMediaTimeNeedsInit = true
                 startNativeEngineIfFlac(stream)
-                // Engine starts paused with engineNeedsInitialSeek = true.
-                // Temporarily unblock LoadControl so ExoPlayer sends at least one
-                // handleBuffer — needed to capture presentationTimeUs and seek.
-                // Without this, the LoadControl blocks immediately and the engine
-                // stays paused forever (HTTP→local transition race).
-                if (nativeEngine != null) {
-                    isNativeEngineActive = false
+                val engine = nativeEngine
+                if (engine != null) {
+                    if (!usbStartMediaTimeNeedsInit && windowOffsetUs >= 0) {
+                        val seekPosUs = maxOf(0L, initialPlayerPositionUs)
+                        engine.seek(seekPosUs)
+                        if (isPlaying) engine.resume()
+                        engineNeedsInitialSeek = false
+                        isNativeEngineActive = true
+                        Log.i(TAG, "createEngineIfNeeded: immediate seek to ${seekPosUs / 1_000_000}s (playing=$isPlaying)")
+                    } else {
+                        isNativeEngineActive = false
+                    }
                 }
                 Log.i(TAG, "createEngineIfNeeded: engine=${nativeEngine != null}")
             }
@@ -119,6 +122,8 @@ class UsbAudioSink(
     private var usbAudioStream: UsbAudioStream? = null
     private val usbAudioDevice = UsbAudioDevice.getInstance(context)
     private var usbStreamingThread: UsbStreamingThread? = null
+
+    @Volatile
     private var nativeEngine: NativeAudioEngine? = null
     private val engineLock = Any()
 
@@ -135,15 +140,20 @@ class UsbAudioSink(
      * DefaultAudioSink calls this startMediaTimeUs internally.
      */
     private var usbStartMediaTimeUs: Long = 0L
+
+    @Volatile
     private var usbStartMediaTimeNeedsInit: Boolean = true
+    private var usbStartFramesWritten: Long = 0L
     private var handledEndOfStream: Boolean = false
 
     /** ExoPlayer's window offset, captured once per track. Never reset by flush.
      *  Used to convert between ExoPlayer timeline and FLAC absolute position. */
+    @Volatile
     private var windowOffsetUs: Long = -1L
 
     /** True when the engine was just created and needs its first seek from handleBuffer.
      *  Prevents play() from resuming the engine before the correct position is known. */
+    @Volatile
     private var engineNeedsInitialSeek: Boolean = false
 
     /** Path of the file the current native engine is decoding. Used to detect track changes. */
@@ -155,6 +165,7 @@ class UsbAudioSink(
     private val QUEUE_BACKPRESSURE_THRESHOLD = 16
 
     /** Tracks ExoPlayer's play/pause state so seek-while-paused doesn't auto-resume. */
+    @Volatile
     private var isPlaying = false
 
     // ── DAC volume ──────────────────────────────────────────────────
@@ -290,6 +301,7 @@ class UsbAudioSink(
             // Capture media timeline offset from first buffer (needed for position tracking)
             if (usbStartMediaTimeNeedsInit) {
                 usbStartMediaTimeUs = maxOf(0L, presentationTimeUs)
+                usbStartFramesWritten = stream.framesWritten
                 usbStartMediaTimeNeedsInit = false
                 // Save window offset once per track (not reset by flush/seek).
                 // windowOffset = ExoPlayer timeline position of track start (position 0).
@@ -323,6 +335,17 @@ class UsbAudioSink(
             val engine = nativeEngine
             if (engine != null) {
                 if (engine.isRunning) {
+                    if (engineNeedsInitialSeek) {
+                        if (windowOffsetUs < 0) {
+                            windowOffsetUs = presentationTimeUs - initialPlayerPositionUs
+                        }
+                        val flacPositionUs = maxOf(0L, presentationTimeUs - windowOffsetUs)
+                        engine.seek(flacPositionUs)
+                        if (isPlaying) engine.resume()
+                        engineNeedsInitialSeek = false
+                        isNativeEngineActive = true
+                        Log.i(TAG, "Native engine late seek to ${flacPositionUs / 1_000_000}s (playing=$isPlaying)")
+                    }
                     buffer.position(buffer.limit())
                     return true
                 }
@@ -422,15 +445,17 @@ class UsbAudioSink(
 
             // Native engine: absolute FLAC position + window offset
             if (streamAlive && engineCreated && windowOffsetUs >= 0) {
+                if (engineNeedsInitialSeek) return AudioSink.CURRENT_POSITION_NOT_SET
                 return windowOffsetUs + engine!!.getPositionUs()
             }
 
             // ExoPlayer pipeline fallback: relative framesWritten + startMediaTime
             if (streamAlive) {
                 if (usbStartMediaTimeNeedsInit) return AudioSink.CURRENT_POSITION_NOT_SET
-                val frames = usbAudioStream?.framesWritten ?: 0L
+                val totalFrames = usbAudioStream?.framesWritten ?: 0L
+                val trackFrames = (totalFrames - usbStartFramesWritten).coerceAtLeast(0L)
                 return if (currentSampleRate > 0) {
-                    usbStartMediaTimeUs + frames * C.MICROS_PER_SECOND / currentSampleRate
+                    usbStartMediaTimeUs + trackFrames * C.MICROS_PER_SECOND / currentSampleRate
                 } else AudioSink.CURRENT_POSITION_NOT_SET
             }
         }
@@ -496,6 +521,7 @@ class UsbAudioSink(
         // ExoPlayer pipeline: flush queue + native stream
         usbStreamingThread?.flush()
         usbAudioStream?.flush()
+        usbStartFramesWritten = usbAudioStream?.framesWritten ?: 0L
         usbStartMediaTimeNeedsInit = true
         handledEndOfStream = false
         // Temporarily unblock LoadControl so ExoPlayer loads at least one chunk
@@ -503,6 +529,7 @@ class UsbAudioSink(
         // Without this, the LoadControl blocks ALL post-seek loading and the engine
         // never knows where to seek to.
         if (nativeEngine?.isRunning == true) {
+            engineNeedsInitialSeek = true
             isNativeEngineActive = false
         }
     }
@@ -528,6 +555,7 @@ class UsbAudioSink(
         // Cache check — avoid needless USB stream recreation
         if (sampleRate == currentSampleRate && channelCount == currentChannelCount
             && usbAudioStream?.isAlive == true) {
+            usbStartFramesWritten = usbAudioStream?.framesWritten ?: 0L
             Log.d(TAG, "USB stream cached for rate=$sampleRate ch=$channelCount — reusing")
             // Engine will be created lazily in handleBuffer when currentTrackPath is set
             return
@@ -630,6 +658,7 @@ class UsbAudioSink(
         }
 
         usbAudioStream = stream
+        usbStartFramesWritten = 0L
         currentSampleRate = sampleRate
         currentChannelCount = channelCount
         muteDelegateIfNeeded()
@@ -708,6 +737,9 @@ class UsbAudioSink(
     private fun releaseUsbStream() {
         val stream = usbAudioStream ?: return
         usbAudioStream = null
+        currentSampleRate = 0
+        currentChannelCount = 0
+        usbStartFramesWritten = 0L
 
         // Stop USB stream FIRST — sets ctx->running=false, which unblocks
         // submitPcmToUrbs inside the native engine's decode thread.
@@ -813,13 +845,36 @@ class UsbAudioSink(
     @Volatile
     private var initialPlayerPositionUs: Long = 0L
 
+    @Volatile
+    private var pendingDiscontinuityPositionUs: Long = -1L
+
     private inner class PlayerIntegrationListener : Player.Listener {
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+            ) {
+                val targetUs = newPosition.positionMs.coerceAtLeast(0L) * 1000L
+                pendingDiscontinuityPositionUs = targetUs
+                initialPlayerPositionUs = targetUs
+            }
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (mediaItem == null) return
 
-            // Capture player position BEFORE engine creation. On restore this is
-            // the saved position (e.g., 158s). On fresh start this is 0.
-            initialPlayerPositionUs = (attachedPlayer?.currentPosition ?: 0L) * 1000L
+            val pending = pendingDiscontinuityPositionUs
+            pendingDiscontinuityPositionUs = -1L
+
+            initialPlayerPositionUs = when {
+                pending >= 0L -> pending
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ->
+                    (attachedPlayer?.currentPosition ?: 0L).coerceAtLeast(0L) * 1000L
+                else -> 0L
+            }
             Log.i(TAG, "onMediaItemTransition: initialPlayerPos=${initialPlayerPositionUs / 1000}ms")
 
             val uri = mediaItem.localConfiguration?.uri
