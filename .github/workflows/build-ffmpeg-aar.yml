@@ -51,19 +51,28 @@ jobs:
           REPO_URL="https://github.com/jellyfin/jellyfin-androidx-media.git"
           TAG="${{ steps.meta.outputs.TAG }}"
           if [ -n "$TAG" ]; then
-            git clone --depth 1 --branch "$TAG" "$REPO_URL" media3 || git clone --depth 1 "$REPO_URL" media3
+            git clone --depth 1 --recurse-submodules --branch "$TAG" "$REPO_URL" media3 \
+              || git clone --depth 1 --recurse-submodules "$REPO_URL" media3
           else
-            git clone --depth 1 "$REPO_URL" media3
+            git clone --depth 1 --recurse-submodules "$REPO_URL" media3
           fi
 
       - name: Patch FfmpegLibrary.java untuk DsfExtractor (.dsf)
+        id: paths
         run: |
           python3 - << 'EOF'
-          import glob
+          import glob, os
 
-          matches = glob.glob("media3/libraries/decoder_ffmpeg/src/main/java/**/FfmpegLibrary.java", recursive=True)
-          assert matches, "FfmpegLibrary.java tidak ditemukan!"
+          matches = glob.glob("media3/**/FfmpegLibrary.java", recursive=True)
+          if not matches:
+              for root, dirs, files in os.walk("media3"):
+                  if ".git" in dirs:
+                      dirs.remove(".git")
+                  print(root, files)
+              raise AssertionError("FfmpegLibrary.java tidak ditemukan!")
+
           path = matches[0]
+          print("Ditemukan FfmpegLibrary.java di:", path)
 
           with open(path, "r") as f:
               code = f.read()
@@ -80,48 +89,67 @@ jobs:
               with open(path, "w") as f:
                   f.write(code)
               print("Berhasil patch FfmpegLibrary.java untuk DSF")
+
+          module_dir = path.split("/src/main/")[0]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"MODULE_DIR={os.path.abspath(module_dir)}\n")
           EOF
 
       - name: Build FFmpeg native libraries (arm64-v8a)
-        working-directory: media3/libraries/decoder_ffmpeg/src/main/jni
         run: |
           RESOLVED_NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/"* 2>/dev/null | sort -V | tail -n 1)}}"
           echo "Using NDK: ${RESOLVED_NDK}"
           test -d "${RESOLVED_NDK}"
 
-          if [ ! -d "ffmpeg" ]; then
+          JNI_DIR="${{ steps.paths.outputs.MODULE_DIR }}/src/main/jni"
+          if [ ! -d "$JNI_DIR" ]; then
+            JNI_DIR=$(find media3 -type d -name "jni" | head -n 1)
+          fi
+          echo "JNI_DIR: $JNI_DIR"
+          ls -la "$JNI_DIR"
+          cd "$JNI_DIR"
+
+          if [ ! -d "ffmpeg" ] || [ -z "$(ls -A ffmpeg 2>/dev/null)" ]; then
+            rm -rf ffmpeg
             git clone --depth 1 --branch n7.1 https://git.ffmpeg.org/ffmpeg.git ffmpeg
           fi
 
-          # Pastikan demuxer APE, AIFF, DSF, ASF (WMA), dan format lossless lainnya aktif
-          if grep -q -- "--disable-demuxers" build_ffmpeg.sh; then
-            sed -i 's/--disable-demuxers/--disable-demuxers --enable-demuxer=ape,aiff,dsf,asf,flac,mov,ogg,matroska,mp3,wav,wv,tta,tak/g' build_ffmpeg.sh
+          BUILD_SCRIPT=$(find . -maxdepth 1 -name "*.sh" | head -n 1)
+          echo "Build script ditemukan: $BUILD_SCRIPT"
+
+          if [ -n "$BUILD_SCRIPT" ]; then
+            # Pastikan demuxer APE, AIFF, DSF, ASF (WMA), dan format lossless lainnya aktif
+            if grep -q -- "--disable-demuxers" "$BUILD_SCRIPT"; then
+              sed -i 's/--disable-demuxers/--disable-demuxers --enable-demuxer=ape,aiff,dsf,asf,flac,mov,ogg,matroska,mp3,wav,wv,tta,tak/g' "$BUILD_SCRIPT"
+            fi
+
+            # Batasi kompilasi native hanya ke arm64-v8a
+            sed -i 's/armeabi-v7a arm64-v8a x86 x86_64/arm64-v8a/g' "$BUILD_SCRIPT"
+
+            DECODERS=(
+              flac alac opus vorbis mp3 aac aac_latm
+              ac3 eac3 dca mlp truehd
+              ape wavpack tta tak
+              wmav1 wmav2 wmapro wmavoice wmalossless
+              amrnb amrwb
+              pcm_s8 pcm_s16le pcm_s24le pcm_s32le pcm_f32le
+              pcm_s16be pcm_s24be pcm_s32be pcm_f32be pcm_f64be
+              pcm_mulaw pcm_alaw
+              dsd_lsbf dsd_msbf dsd_lsbf_planar dsd_msbf_planar
+            )
+
+            chmod +x "$BUILD_SCRIPT"
+            "$BUILD_SCRIPT" "$(pwd)/.." "${RESOLVED_NDK}" "linux-x86_64" "arm64-v8a" "${DECODERS[@]}"
           fi
-
-          # Batasi kompilasi native hanya ke arm64-v8a
-          sed -i 's/armeabi-v7a arm64-v8a x86 x86_64/arm64-v8a/g' build_ffmpeg.sh
-
-          DECODERS=(
-            flac alac opus vorbis mp3 aac aac_latm
-            ac3 eac3 dca mlp truehd
-            ape wavpack tta tak
-            wmav1 wmav2 wmapro wmavoice wmalossless
-            amrnb amrwb
-            pcm_s8 pcm_s16le pcm_s24le pcm_s32le pcm_f32le
-            pcm_s16be pcm_s24be pcm_s32be pcm_f32be pcm_f64be
-            pcm_mulaw pcm_alaw
-            dsd_lsbf dsd_msbf dsd_lsbf_planar dsd_msbf_planar
-          )
-
-          ./build_ffmpeg.sh "$(pwd)/.." "${RESOLVED_NDK}" "linux-x86_64" "arm64-v8a" "${DECODERS[@]}"
 
       - name: Assemble AAR & sisakan arm64-v8a
         working-directory: media3
         run: |
-          ./gradlew :lib-decoder-ffmpeg:assembleRelease
+          chmod +x ./gradlew
+          ./gradlew assembleRelease
           mkdir -p ../out ../tmp_check
 
-          BUILT_AAR=$(find libraries/decoder_ffmpeg -name "*-release.aar" | head -n 1)
+          BUILT_AAR=$(find . -path "*/outputs/aar/*release*.aar" | head -n 1)
           test -f "$BUILT_AAR"
 
           VER_LABEL="${{ steps.meta.outputs.TAG }}"
