@@ -22,7 +22,6 @@ jobs:
             TAG="$INPUT_VER"
           else
             TAGS=$(git ls-remote --tags "$REPO_URL" | awk -F/ '{print $3}' | grep -v '\^{}' || true)
-            # Cocokkan tag 1.9.x (dengan atau tanpa awalan 'v', mis. 1.9.3+1 atau v1.9.3+1)
             TAG=$(echo "$TAGS" | grep -E '^v?1\.9\.' | sort -V | tail -n1 || true)
             if [ -z "$TAG" ]; then
               TAG=$(echo "$TAGS" | grep -E '^v?[0-9]+\.[0-9]+' | sort -V | tail -n1 || true)
@@ -64,13 +63,7 @@ jobs:
           import glob, os
 
           matches = glob.glob("media3/**/FfmpegLibrary.java", recursive=True)
-          if not matches:
-              for root, dirs, files in os.walk("media3"):
-                  if ".git" in dirs:
-                      dirs.remove(".git")
-                  print(root, files)
-              raise AssertionError("FfmpegLibrary.java tidak ditemukan!")
-
+          assert matches, "FfmpegLibrary.java tidak ditemukan!"
           path = matches[0]
           print("Ditemukan FfmpegLibrary.java di:", path)
 
@@ -105,8 +98,6 @@ jobs:
           if [ ! -d "$JNI_DIR" ]; then
             JNI_DIR=$(find media3 -type d -name "jni" | head -n 1)
           fi
-          echo "JNI_DIR: $JNI_DIR"
-          ls -la "$JNI_DIR"
           cd "$JNI_DIR"
 
           if [ ! -d "ffmpeg" ] || [ -z "$(ls -A ffmpeg 2>/dev/null)" ]; then
@@ -117,30 +108,46 @@ jobs:
           BUILD_SCRIPT=$(find . -maxdepth 1 -name "*.sh" | head -n 1)
           echo "Build script ditemukan: $BUILD_SCRIPT"
 
-          if [ -n "$BUILD_SCRIPT" ]; then
-            # Pastikan demuxer APE, AIFF, DSF, ASF (WMA), dan format lossless lainnya aktif
-            if grep -q -- "--disable-demuxers" "$BUILD_SCRIPT"; then
-              sed -i 's/--disable-demuxers/--disable-demuxers --enable-demuxer=ape,aiff,dsf,asf,flac,mov,ogg,matroska,mp3,wav,wv,tta,tak/g' "$BUILD_SCRIPT"
-            fi
+          python3 - << 'EOF'
+          import glob, re
 
-            # Batasi kompilasi native hanya ke arm64-v8a
-            sed -i 's/armeabi-v7a arm64-v8a x86 x86_64/arm64-v8a/g' "$BUILD_SCRIPT"
+          scripts = glob.glob("*.sh")
+          assert scripts, "Script build FFmpeg tidak ditemukan!"
+          script_path = scripts[0]
 
-            DECODERS=(
-              flac alac opus vorbis mp3 aac aac_latm
-              ac3 eac3 dca mlp truehd
-              ape wavpack tta tak
-              wmav1 wmav2 wmapro wmavoice wmalossless
-              amrnb amrwb
-              pcm_s8 pcm_s16le pcm_s24le pcm_s32le pcm_f32le
-              pcm_s16be pcm_s24be pcm_s32be pcm_f32be pcm_f64be
-              pcm_mulaw pcm_alaw
-              dsd_lsbf dsd_msbf dsd_lsbf_planar dsd_msbf_planar
-            )
+          with open(script_path, "r") as f:
+              content = f.read()
 
-            chmod +x "$BUILD_SCRIPT"
-            "$BUILD_SCRIPT" "$(pwd)/.." "${RESOLVED_NDK}" "linux-x86_64" "arm64-v8a" "${DECODERS[@]}"
-          fi
+          # 1. Aktifkan demuxer APE, AIFF, DSF, ASF (WMA), dan format lossless lainnya
+          if "--disable-demuxers" in content:
+              content = content.replace(
+                  "--disable-demuxers",
+                  "--disable-demuxers --enable-demuxer=ape,aiff,dsf,asf,flac,mov,ogg,matroska,mp3,wav,wv,tta,tak"
+              )
+
+          # 2. Hapus target ABI selain arm64-v8a (baik sebaris maupun multibaris)
+          content = re.sub(r'\b(armeabi-v7a|x86_64|x86)\b', '', content)
+
+          with open(script_path, "w") as f:
+              f.write(content)
+          print("Berhasil konfigurasi ABI arm64-v8a & demuxers di", script_path)
+          EOF
+
+          DECODERS=(
+            flac alac opus vorbis mp3 aac aac_latm
+            ac3 eac3 dca mlp truehd
+            ape wavpack tta tak
+            wmav1 wmav2 wmapro wmavoice wmalossless
+            amrnb amrwb
+            pcm_s8 pcm_s16le pcm_s24le pcm_s32le pcm_f32le
+            pcm_s16be pcm_s24be pcm_s32be pcm_f32be pcm_f64be
+            pcm_mulaw pcm_alaw
+            dsd_lsbf dsd_msbf dsd_lsbf_planar dsd_msbf_planar
+          )
+
+          # Argumen ke-4 adalah Android API Level (24 = Android 7.0, aman untuk NDK r30 & Jetpack Compose)
+          chmod +x "$BUILD_SCRIPT"
+          "$BUILD_SCRIPT" "$(pwd)/.." "${RESOLVED_NDK}" "linux-x86_64" 24 "${DECODERS[@]}"
 
       - name: Assemble AAR & sisakan arm64-v8a
         working-directory: media3
