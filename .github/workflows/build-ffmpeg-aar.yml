@@ -13,7 +13,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Tentukan versi/tag Jellyfin Media3
-            - name: Tentukan versi/tag Jellyfin Media3
         id: meta
         run: |
           REPO_URL="https://github.com/jellyfin/jellyfin-androidx-media.git"
@@ -33,16 +32,11 @@ jobs:
           echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
           echo "Tag/branch terpilih: '${TAG:-default-branch}'"
 
-      - name: Clone Jellyfin AndroidX Media3
-        run: |
-          REPO_URL="https://github.com/jellyfin/jellyfin-androidx-media.git"
-          TAG="${{ steps.meta.outputs.TAG }}"
-          if [ -n "$TAG" ]; then
-            git clone --depth 1 --branch "$TAG" "$REPO_URL" media3 || git clone --depth 1 "$REPO_URL" media3
-          else
-            git clone --depth 1 "$REPO_URL" media3
-          fi
-
+      - name: Set up JDK 17 & Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -54,8 +48,13 @@ jobs:
 
       - name: Clone Jellyfin AndroidX Media3
         run: |
-          git clone --depth 1 --branch "${{ steps.meta.outputs.TAG }}" \
-            https://github.com/jellyfin/jellyfin-androidx-media.git media3
+          REPO_URL="https://github.com/jellyfin/jellyfin-androidx-media.git"
+          TAG="${{ steps.meta.outputs.TAG }}"
+          if [ -n "$TAG" ]; then
+            git clone --depth 1 --branch "$TAG" "$REPO_URL" media3 || git clone --depth 1 "$REPO_URL" media3
+          else
+            git clone --depth 1 "$REPO_URL" media3
+          fi
 
       - name: Patch FfmpegLibrary.java untuk DsfExtractor (.dsf)
         run: |
@@ -125,7 +124,8 @@ jobs:
           BUILT_AAR=$(find libraries/decoder_ffmpeg -name "*-release.aar" | head -n 1)
           test -f "$BUILT_AAR"
 
-          OUT_AAR="../out/media3-ffmpeg-decoder-${{ steps.meta.outputs.TAG }}-arm64.aar"
+          VER_LABEL="${{ steps.meta.outputs.TAG }}"
+          OUT_AAR="../out/media3-ffmpeg-decoder-${VER_LABEL:-latest}-arm64.aar"
           cp "$BUILT_AAR" "$OUT_AAR"
           zip -d "$OUT_AAR" 'jni/armeabi-v7a/*' 'jni/x86/*' 'jni/x86_64/*' || true
 
