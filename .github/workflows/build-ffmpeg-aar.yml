@@ -1,0 +1,67 @@
+name: Build Media3 FFmpeg AAR
+
+on:
+  workflow_dispatch:
+
+env:
+  MEDIA3_TAG: "1.9.3"
+  FFMPEG_BRANCH: "release/6.0"
+  ANDROID_API: "31"
+  DECODERS: "vorbis opus flac alac pcm_mulaw pcm_alaw mp3 amrnb amrwb aac ac3 eac3 dca mlp truehd"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout Media3
+        uses: actions/checkout@v4
+        with:
+          repository: androidx/media
+          ref: ${{ env.MEDIA3_TAG }}
+          path: media
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK (terima lisensi)
+        uses: android-actions/setup-android@v3
+
+      - name: Android NDK r26b
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26b
+
+      - name: Clone FFmpeg
+        run: |
+          cd media/libraries/decoder_ffmpeg/src/main/jni
+          git clone https://github.com/FFmpeg/FFmpeg.git --branch="${FFMPEG_BRANCH}" --depth=1 ffmpeg
+
+      - name: Build FFmpeg (native)
+        run: |
+          MODULE="$GITHUB_WORKSPACE/media/libraries/decoder_ffmpeg/src/main"
+          cd "$MODULE/jni"
+          chmod +x build_ffmpeg.sh
+          ./build_ffmpeg.sh "$MODULE" "${{ steps.ndk.outputs.ndk-path }}" "linux-x86_64" "${ANDROID_API}" ${DECODERS}
+
+      - name: Build AAR
+        run: |
+          cd media
+          # CEK: nama proyek Gradle bisa ':lib-decoder-ffmpeg' atau ':media-lib-decoder-ffmpeg'
+          ./gradlew :lib-decoder-ffmpeg:assembleRelease || ./gradlew :media-lib-decoder-ffmpeg:assembleRelease
+
+      - name: Sisakan arm64-v8a saja
+        run: |
+          AAR=$(find media/libraries/decoder_ffmpeg -name "*release*.aar" | head -n1)
+          echo "AAR: $AAR"
+          mkdir -p out
+          cp "$AAR" out/lib-decoder-ffmpeg-release.aar
+          zip -d out/lib-decoder-ffmpeg-release.aar 'jni/armeabi-v7a/*' 'jni/x86/*' 'jni/x86_64/*' || true
+          unzip -l out/lib-decoder-ffmpeg-release.aar | grep -E "jni/|\.so" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-aar
+          path: out/*.aar
