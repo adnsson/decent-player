@@ -57,6 +57,9 @@ struct UrbSlot {
 
     /** Actual number of bytes written to buffer for current submission. */
     int dataLength;
+
+    /** Number of audio frames queued in this URB slot. */
+    int frames;
 };
 
 /**
@@ -83,6 +86,7 @@ struct UsbAudioContext {
     int32_t transferBufferCapacity;
 
     int64_t framesWritten;
+    std::atomic<int64_t> framesInFlight{0};
     bool interfaceClaimed;
 
     // ── Ring buffer ─────────────────────────────────────────────

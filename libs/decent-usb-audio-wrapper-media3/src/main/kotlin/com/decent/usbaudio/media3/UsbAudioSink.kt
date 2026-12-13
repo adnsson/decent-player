@@ -23,6 +23,7 @@ import com.decent.usbaudio.UsbAudioDevice
 import com.decent.usbaudio.UsbAudioStream
 import java.io.File
 import java.nio.ByteBuffer
+import kotlin.math.abs
 
 /**
  * ExoPlayer [androidx.media3.exoplayer.audio.AudioSink] that sends PCM and Native DSD
@@ -133,9 +134,15 @@ class UsbAudioSink(
     @Volatile
     private var engineNeedsInitialSeek: Boolean = false
 
+    @Volatile
+    private var pendingSeekTargetUs: Long = -1L
+
     private var activeEnginePath: String? = null
 
     private val QUEUE_BACKPRESSURE_THRESHOLD = 16
+
+    private fun backpressureThreshold(): Int =
+        if (currentIsNativeDsd || currentSampleRate > 96000) 4 else QUEUE_BACKPRESSURE_THRESHOLD
 
     @Volatile
     private var isPlaying = false
@@ -178,7 +185,16 @@ class UsbAudioSink(
 
     override fun supportsFormat(format: Format): Boolean {
         if (format.codecs == CODEC_DSD_NATIVE) {
-            return config.bitPerfectEnabled && format.channelCount == 2 && format.sampleRate > 0
+            if (!config.bitPerfectEnabled || format.channelCount != 2 || format.sampleRate <= 0) {
+                return false
+            }
+            val device = usbAudioDevice.findUsbAudioDevice() ?: return false
+            if (!usbAudioDevice.hasPermission(device)) return false
+            val dsdBitRate = format.sampleRate * 32
+            if (usbAudioDevice.findDsdAltSetting(dsdBitRate) == null) {
+                usbAudioDevice.openDevice(device)
+            }
+            return usbAudioDevice.findDsdAltSetting(dsdBitRate) != null
         }
         val mime = format.sampleMimeType
         if (mime == MIME_DSD_LSBF_PLANAR || mime == MIME_DSD_MSBF_PLANAR) {
@@ -286,6 +302,15 @@ class UsbAudioSink(
             }
 
             if (usbStartMediaTimeNeedsInit) {
+                val seekTarget = pendingSeekTargetUs
+                if (seekTarget >= 0L && windowOffsetUs >= 0L) {
+                    val relativePosUs = presentationTimeUs - windowOffsetUs
+                    if (abs(relativePosUs - seekTarget) > 400_000L) {
+                        buffer.position(buffer.limit())
+                        return true
+                    }
+                }
+                pendingSeekTargetUs = -1L
                 usbStartMediaTimeUs = maxOf(0L, presentationTimeUs)
                 usbStartFramesWritten = stream.framesWritten
                 usbStartMediaTimeNeedsInit = false
@@ -340,7 +365,7 @@ class UsbAudioSink(
 
             val thread = usbStreamingThread ?: return true
 
-            if (thread.queueSize() >= QUEUE_BACKPRESSURE_THRESHOLD) {
+            if (thread.queueSize() >= backpressureThreshold()) {
                 return false
             }
 
@@ -375,7 +400,11 @@ class UsbAudioSink(
         }
 
         unmuteDelegateIfNeeded()
-        return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        val accepted = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        if (accepted && pendingSeekTargetUs >= 0L) {
+            pendingSeekTargetUs = -1L
+        }
+        return accepted
     }
 
     // ── Position tracking via USB framesWritten ────────────────────────
@@ -422,6 +451,9 @@ class UsbAudioSink(
                     usbStartMediaTimeUs + trackFrames * C.MICROS_PER_SECOND / currentSampleRate
                 } else AudioSink.CURRENT_POSITION_NOT_SET
             }
+        }
+        if (pendingSeekTargetUs >= 0L) {
+            return AudioSink.CURRENT_POSITION_NOT_SET
         }
         return super.getCurrentPositionUs(sourceEnded)
     }
@@ -486,6 +518,7 @@ class UsbAudioSink(
     }
 
     override fun reset() {
+        pendingSeekTargetUs = -1L
         super.reset()
     }
 
@@ -776,6 +809,7 @@ class UsbAudioSink(
                 val targetUs = newPosition.positionMs.coerceAtLeast(0L) * 1000L
                 pendingDiscontinuityPositionUs = targetUs
                 initialPlayerPositionUs = targetUs
+                pendingSeekTargetUs = targetUs
             }
         }
 
@@ -784,6 +818,7 @@ class UsbAudioSink(
 
             val pending = pendingDiscontinuityPositionUs
             pendingDiscontinuityPositionUs = -1L
+            pendingSeekTargetUs = -1L
 
             initialPlayerPositionUs = when {
                 pending >= 0L -> pending

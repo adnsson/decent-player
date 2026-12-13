@@ -28,10 +28,48 @@
 #define USBDEVFS_URB_ISO_ASAP 0x02
 #endif
 
+// Mode packing DSD 32-bit untuk UAC2 TYPE_I_RAW_DATA:
+// 1 = Byte-swap 32-bit word (DSD_U32_LE -> DSD_U32_BE, standar Comtrue CT7601 / XMOS)
+// 2 = Bit-reverse per byte (LSBF -> MSBF)
+// 3 = Keduanya (Byte-swap + Bit-reverse)
+#ifndef DSD_PACK_MODE
+#define DSD_PACK_MODE 1
+#endif
+
 #define TAG "UsbAudioOutput"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+// ── Native DSD 32-bit packing ───────────────────────────────────────
+
+static inline uint8_t reverseBits8(uint8_t b) {
+    b = ((b & 0xF0u) >> 4) | ((b & 0x0Fu) << 4);
+    b = ((b & 0xCCu) >> 2) | ((b & 0x33u) << 2);
+    b = ((b & 0xAAu) >> 1) | ((b & 0x55u) << 1);
+    return b;
+}
+
+static void copyDsd32(const uint8_t *src, uint8_t *dst, int numWords) {
+    for (int i = 0; i < numWords; i++) {
+        uint32_t w;
+        memcpy(&w, src + i * 4, sizeof(uint32_t));
+
+#if (DSD_PACK_MODE & 2)
+        uint8_t b0 = reverseBits8(w & 0xFFu);
+        uint8_t b1 = reverseBits8((w >> 8) & 0xFFu);
+        uint8_t b2 = reverseBits8((w >> 16) & 0xFFu);
+        uint8_t b3 = reverseBits8((w >> 24) & 0xFFu);
+        w = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
+#endif
+
+#if (DSD_PACK_MODE & 1)
+        w = __builtin_bswap32(w);
+#endif
+
+        memcpy(dst + i * 4, &w, sizeof(uint32_t));
+    }
+}
 
 // ── Float → PCM conversion ──────────────────────────────────────────
 
@@ -76,6 +114,7 @@ static bool allocRing(UsbAudioContext *ctx) {
         ctx->ring[i].urb = (struct usbdevfs_urb *)calloc(1, urbStructSize);
         ctx->ring[i].buffer = (uint8_t *)malloc(USB_AUDIO_URB_BUFFER_SIZE);
         ctx->ring[i].dataLength = 0;
+        ctx->ring[i].frames = 0;
         if (!ctx->ring[i].urb || !ctx->ring[i].buffer) {
             LOGE("allocRing: OOM at slot %d", i);
             for (int j = 0; j <= i; j++) {
@@ -96,6 +135,7 @@ static void freeRing(UsbAudioContext *ctx) {
         free(ctx->ring[i].buffer);
         ctx->ring[i].urb = nullptr;
         ctx->ring[i].buffer = nullptr;
+        ctx->ring[i].frames = 0;
     }
     ctx->ringAllocated = false;
 }
@@ -222,10 +262,13 @@ static int submitRingUrb(UsbAudioContext *ctx, const int *pktSizes, int numPacke
     for (int i = 0; i < numPackets; i++)
         u->iso_frame_desc[i].length = (unsigned)pktSizes[i];
 
+    int urbFrames = (ctx->bytesPerFrame > 0) ? (totalBytes / ctx->bytesPerFrame) : 0;
     slot->dataLength = totalBytes;
+    slot->frames = urbFrames;
 
     int ret = ioctl(ctx->fd, USBDEVFS_SUBMITURB, u);
     if (ret < 0) {
+        slot->frames = 0;
         LOGE("SUBMITURB FAILED slot=%d ep=0x%02x bytes=%d pkts=%d errno=%d (%s)",
              ctx->submitIdx, ctx->endpointOut, totalBytes, numPackets, errno, strerror(errno));
         return -1;
@@ -233,6 +276,7 @@ static int submitRingUrb(UsbAudioContext *ctx, const int *pktSizes, int numPacke
 
     ctx->submitIdx = (ctx->submitIdx + 1) % USB_AUDIO_NUM_URBS;
     ctx->urbsInFlight++;
+    ctx->framesInFlight.fetch_add(urbFrames, std::memory_order_relaxed);
     return 0;
 }
 
@@ -248,6 +292,9 @@ static int reapOldestUrb(UsbAudioContext *ctx, int timeoutMs) {
                 c = nullptr;
                 continue;
             }
+            int reapedFrames = ctx->ring[ctx->reapIdx].frames;
+            ctx->ring[ctx->reapIdx].frames = 0;
+            ctx->framesInFlight.fetch_sub(reapedFrames, std::memory_order_relaxed);
             ctx->reapIdx = (ctx->reapIdx + 1) % USB_AUDIO_NUM_URBS;
             ctx->urbsInFlight--;
             return 0;
@@ -325,7 +372,11 @@ static int drainAllUrbs(UsbAudioContext *ctx) {
         }
     }
 
+    for (int i = 0; i < USB_AUDIO_NUM_URBS; i++) {
+        ctx->ring[i].frames = 0;
+    }
     ctx->urbsInFlight = 0;
+    ctx->framesInFlight.store(0, std::memory_order_relaxed);
     ctx->submitIdx = 0;
     ctx->reapIdx = 0;
 
@@ -363,6 +414,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioCreate(
     ctx->transferBuffer = nullptr;
     ctx->transferBufferCapacity = 0;
     ctx->framesWritten = 0;
+    ctx->framesInFlight.store(0, std::memory_order_relaxed);
     ctx->interfaceClaimed = true;
     ctx->submitIdx = 0;
     ctx->reapIdx = 0;
@@ -429,6 +481,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioStart(
     if (!ctx) return JNI_FALSE;
     ctx->running.store(true);
     ctx->framesWritten = 0;
+    ctx->framesInFlight.store(0, std::memory_order_relaxed);
     ctx->submitIdx = 0;
     ctx->reapIdx = 0;
     ctx->urbsInFlight = 0;
@@ -530,6 +583,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeFlush(
     ctx->frameAccumulator = 0.0;
     ctx->residualBytes = 0;
     ctx->framesWritten = 0;
+    ctx->framesInFlight.store(0, std::memory_order_relaxed);
     LOGI("Flush: frameAccumulator, residual, and framesWritten reset");
 }
 
@@ -574,7 +628,10 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeGetFramesWritten(
         JNIEnv *, jobject, jlong h) {
     auto *ctx = reinterpret_cast<UsbAudioContext *>(h);
     if (!ctx) return 0;
-    return (jlong)ctx->framesWritten;
+    int64_t written = ctx->framesWritten;
+    int64_t inflight = ctx->framesInFlight.load(std::memory_order_relaxed);
+    int64_t played = written - inflight;
+    return (jlong)(played > 0 ? played : 0);
 }
 
 JNIEXPORT void JNICALL
@@ -796,7 +853,9 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
     jbyte *rawData = env->GetByteArrayElements(pcm, nullptr);
     if (!rawData) return;
 
-    if (inputBitDepth == ctx->bitDepth) {
+    if (ctx->isDsd && inputBitDepth == 32 && ctx->bitDepth == 32) {
+        copyDsd32(reinterpret_cast<const uint8_t *>(rawData), ctx->transferBuffer, totalSamples);
+    } else if (inputBitDepth == ctx->bitDepth) {
         memcpy(ctx->transferBuffer, rawData, inputBytes);
     } else if (inputBitDepth == 16 && ctx->bitDepth == 32) {
         padInt16ToInt32((uint8_t *)rawData, ctx->transferBuffer, totalSamples);
