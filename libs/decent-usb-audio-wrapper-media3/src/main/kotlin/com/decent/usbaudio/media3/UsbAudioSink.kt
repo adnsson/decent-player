@@ -241,7 +241,12 @@ class UsbAudioSink(
         }
     }
 
+    /** True jika format yang sedang dikonfigurasi adalah DSD native/DoP (butuh stream USB). */
+    private var configuredForDsdPassthrough: Boolean = false
+
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        configuredForDsdPassthrough =
+            inputFormat.codecs == CODEC_DSD_NATIVE || inputFormat.codecs == CODEC_DSD_DOP
         val enc = inputFormat.pcmEncoding
         if (enc != Format.NO_VALUE) currentEncoding = enc
 
@@ -446,6 +451,14 @@ class UsbAudioSink(
                 }
             }
 
+            buffer.position(buffer.limit())
+            return true
+        }
+
+        if (configuredForDsdPassthrough) {
+            // Stream USB sudah mati (mis. DAC dicabut saat native DSD/DoP) tapi player belum
+            // dibangun ulang: buffer ini berisi bit DSD mentah. Jangan teruskan ke delegate
+            // (akan terdengar sebagai noise keras di speaker); buang sampai format berganti.
             buffer.position(buffer.limit())
             return true
         }
