@@ -1,9 +1,9 @@
 /**
  * @file usb-audio-output.h
- * @brief Direct USB audio output context for bit-perfect playback.
+ * @brief Direct USB audio output context for bit-perfect playback (PCM & Native DSD).
  *
  * Pipeline architecture:
- * - Pre-allocated ring buffer of 64 URB slots
+ * - Pre-allocated ring buffer of 80 URB slots
  * - Each URB = 8 ISO packets (1ms of audio at high-speed)
  * - URBs complete in FIFO order (ISO_ASAP guarantees this)
  * - No malloc/free during streaming — avoids MTE pointer tag issues
@@ -33,10 +33,10 @@
 
 /**
  * Max bytes per URB data buffer.
- * Worst case: 384kHz * 4 bytes * 2 channels / 8000 microframes * 8 packets
- *           = 384 * 8 = 3072 bytes per URB. Round up generously.
+ * Covers up to DSD512 stereo (705.6kHz * 8 bytes / 8000 microframes * 8 packets
+ * = ~5645 bytes per URB). Round up generously to 8192 bytes.
  */
-#define USB_AUDIO_URB_BUFFER_SIZE 4096
+#define USB_AUDIO_URB_BUFFER_SIZE 8192
 
 /**
  * One slot in the pre-allocated URB ring buffer.
@@ -52,7 +52,7 @@ struct UrbSlot {
      */
     struct usbdevfs_urb *urb;
 
-    /** Data buffer for PCM audio. Fixed size, pre-allocated. */
+    /** Data buffer for PCM / Native DSD audio. Fixed size, pre-allocated. */
     uint8_t *buffer;
 
     /** Actual number of bytes written to buffer for current submission. */
@@ -73,6 +73,7 @@ struct UsbAudioContext {
     int32_t bytesPerSample;
     int32_t bytesPerFrame;
     int32_t maxPacketSize;
+    bool isDsd;
 
     std::atomic<bool> running;
     std::atomic<float> softwareGain{1.0f};
@@ -105,11 +106,6 @@ struct UsbAudioContext {
 
     /**
      * Frames per microframe, calibrated from the DAC's async feedback endpoint.
-     * More accurate than the nominal sampleRate/8000.0 calculation because it
-     * reflects the DAC's actual hardware clock frequency.
-     * E.g., nominal 44100Hz = 5.5125 fpmf, but DAC may report 5.5127 (44101.6Hz).
-     * Without calibration, the drift causes periodic pops as the DAC's internal
-     * buffer underflows or overflows.
      */
     double calibratedFpmf;
 
@@ -117,20 +113,11 @@ struct UsbAudioContext {
      * Residual buffer for bytes that didn't align to a complete frame
      * at the end of a write() call. Prepended to the next call's data
      * to avoid micro-discontinuities (pops) at buffer boundaries.
-     * Max size = bytesPerFrame - 1 (e.g., 7 bytes for 32-bit stereo).
      */
     uint8_t residualBuffer[USB_AUDIO_URB_BUFFER_SIZE];
     int residualBytes;
 
     // ── Continuous feedback ─────────────────────────────────────
-    /**
-     * Dedicated URB for the async feedback endpoint. Submitted at start
-     * and continuously recycled during streaming. When the reap loop
-     * gets this URB instead of an audio URB, it updates calibratedFpmf
-     * and resubmits — tracking the DAC's actual clock in real-time.
-     * Effective polling interval is ~1 ms (the host controller schedules
-     * the feedback endpoint once per microframe).
-     */
     struct usbdevfs_urb *feedbackUrb;
     uint8_t feedbackBuffer[4];
     bool feedbackInFlight;
@@ -138,17 +125,7 @@ struct UsbAudioContext {
 
 // ── Functions accessible from native-audio-engine ──────────────────
 
-/**
- * Submit PCM data (already in the target bit depth) to the USB pipeline.
- * Blocks when the URB ring is full (natural backpressure from DAC clock).
- */
 void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalBytes);
-
-/** 16-bit → 32-bit: shift left 16. */
 void padInt16ToInt32(const uint8_t *src, uint8_t *dst, int numSamples);
-
-/** 24-bit packed (3 bytes/sample) → 32-bit: sign-extend + shift left 8. */
 void padInt24ToInt32(const uint8_t *src, uint8_t *dst, int numSamples);
-
-/** int32 (24-bit sign-extended from libFLAC) → 32-bit: shift left 8. */
 void shiftInt32From24(const uint8_t *src, uint8_t *dst, int numSamples);

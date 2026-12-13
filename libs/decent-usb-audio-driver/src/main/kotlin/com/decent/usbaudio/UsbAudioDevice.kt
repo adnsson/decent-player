@@ -14,23 +14,16 @@ import android.os.Build
 import android.util.Log
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.ceil
 
-
-/**
- * Manages the lifecycle of a USB Audio Class device for bit-perfect output.
- *
- * Responsibilities:
- * - Discover connected USB audio devices
- * - Request user permission via [UsbManager.requestPermission]
- * - Open the device and extract endpoint/interface info
- * - Provide the file descriptor and endpoint addresses to [UsbAudioStream]
- *
- * This class does NOT perform audio I/O — that's handled by the native layer
- * via [UsbAudioStream].
- *
- * @author DecentPlayer project
- */
 class UsbAudioDevice private constructor(private val context: Context) {
+
+    data class StreamAltConfig(
+        val altSetting: Int,
+        val bitDepth: Int,
+        val isRawDsd: Boolean,
+        val maxPacketSize: Int
+    )
 
     private var usbManager: UsbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
     private var connection: UsbDeviceConnection? = null
@@ -40,16 +33,12 @@ class UsbAudioDevice private constructor(private val context: Context) {
     companion object {
         private const val TAG = "UsbAudioDevice"
         private const val ACTION_USB_PERMISSION_SUFFIX = ".USB_AUDIO_PERMISSION"
-        /** Hardware volume window below the DAC's maximum, in dB. */
         private const val HW_VOLUME_RANGE_DB = 60
+        private const val UAC2_FORMAT_TYPE_I_RAW_DATA = -0x80000000 // 0x80000000 (bit 31)
 
         @Volatile
         private var instance: UsbAudioDevice? = null
 
-        /**
-         * Get the singleton instance. All callers share the same connection
-         * share the same connection and fd, preventing ENODEV from competing opens.
-         */
         fun getInstance(context: Context): UsbAudioDevice {
             return instance ?: synchronized(this) {
                 instance ?: UsbAudioDevice(context.applicationContext).also { instance = it }
@@ -57,49 +46,26 @@ class UsbAudioDevice private constructor(private val context: Context) {
         }
     }
 
-
-    /**
-     * Find the first connected USB audio output device.
-     *
-     * Scans all USB devices for one with an AudioStreaming interface
-     * (class=1, subclass=2) that has an isochronous OUT endpoint.
-     *
-     * @return The USB device, or null if none found.
-     */
     fun findUsbAudioDevice(): UsbDevice? {
         for (device in usbManager.deviceList.values) {
             for (i in 0 until device.interfaceCount) {
                 val iface = device.getInterface(i)
-                // USB Audio Class: class=1 (Audio), subclass=2 (AudioStreaming)
                 if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
-                    iface.interfaceSubclass == 2) {
-                    Log.i(TAG, "Found USB audio device: ${device.productName} " +
-                            "(vendor=0x${device.vendorId.toString(16)}, " +
-                            "product=0x${device.productId.toString(16)})")
+                    iface.interfaceSubclass == 2
+                ) {
                     return device
                 }
             }
         }
-        Log.d(TAG, "No USB audio device found")
         return null
     }
 
-    /**
-     * Check if we already have permission to access the device.
-     */
     fun hasPermission(device: UsbDevice): Boolean {
         return usbManager.hasPermission(device)
     }
 
-    /**
-     * Request permission from the user to access the USB device.
-     *
-     * @param device   The USB device to request access for.
-     * @param callback Called with true if permission granted, false otherwise.
-     */
     fun requestPermission(device: UsbDevice, callback: (Boolean) -> Unit) {
         if (usbManager.hasPermission(device)) {
-            Log.i(TAG, "Permission already granted for ${device.productName}")
             callback(true)
             return
         }
@@ -107,16 +73,15 @@ class UsbAudioDevice private constructor(private val context: Context) {
         val intent = Intent(context.packageName + ACTION_USB_PERMISSION_SUFFIX)
         intent.setPackage(context.packageName)
         val permissionIntent = PendingIntent.getBroadcast(
-                context, 0,
-                intent,
-                PendingIntent.FLAG_MUTABLE
+            context, 0,
+            intent,
+            PendingIntent.FLAG_MUTABLE
         )
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context, intent: Intent) {
                 if (intent.action == context.packageName + ACTION_USB_PERMISSION_SUFFIX) {
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    Log.i(TAG, "USB permission result: granted=$granted for ${device.productName}")
                     context.unregisterReceiver(this)
                     callback(granted)
                 }
@@ -131,29 +96,19 @@ class UsbAudioDevice private constructor(private val context: Context) {
         }
 
         usbManager.requestPermission(device, permissionIntent)
-        Log.i(TAG, "Permission requested for ${device.productName}")
     }
 
-    /**
-     * Open the USB device and extract all information needed for audio I/O.
-     *
-     * Finds the AudioStreaming interface, locates the isochronous OUT and
-     * feedback IN endpoints, and returns everything the native layer needs.
-     *
-     * @param device The USB audio device to open.
-     * @return Device info with fd and endpoint addresses, or null on failure.
-     */
-    /** Cached device info from the last successful openDevice() call. */
     private var cachedDeviceInfo: UsbAudioDeviceInfo? = null
+    private var parsedAltSettings: List<Pair<Int, Int>> = emptyList()
+    private var parsedAllAltConfigs: List<StreamAltConfig> = emptyList()
+    private var supportedDiscreteRates: Set<Int> = emptySet()
+    private var supportedRateRanges: List<IntRange> = emptyList()
 
     fun openDevice(device: UsbDevice): UsbAudioDeviceInfo? {
-        // Return cached info if already open with valid connection
         val cached = cachedDeviceInfo
         if (cached != null && connection != null) {
-            Log.i(TAG, "Device already open, reusing fd=${cached.fd}")
             return cached
         }
-        // Close any stale connection before opening new
         closeDevice()
         val conn = usbManager.openDevice(device)
         if (conn == null) {
@@ -161,41 +116,33 @@ class UsbAudioDevice private constructor(private val context: Context) {
             return null
         }
 
-        // Find the AudioStreaming interface and its endpoints
         var streamingInterface: UsbInterface? = null
         var endpointOut = -1
         var endpointFeedback = -1
         var maxPacketSize = 0
         var altSettingCount = 0
 
-        // Count alternate settings for the streaming interface
         for (i in 0 until device.interfaceCount) {
             val iface = device.getInterface(i)
             if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
-                iface.interfaceSubclass == 2) {
+                iface.interfaceSubclass == 2
+            ) {
                 altSettingCount++
 
-                // Look for endpoints in non-zero alt settings
                 if (iface.endpointCount > 0 && streamingInterface == null) {
                     streamingInterface = iface
 
                     for (e in 0 until iface.endpointCount) {
                         val ep = iface.getEndpoint(e)
                         when {
-                            // Isochronous OUT endpoint (audio data)
                             ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC &&
-                                    ep.direction == UsbConstants.USB_DIR_OUT -> {
+                                ep.direction == UsbConstants.USB_DIR_OUT -> {
                                 endpointOut = ep.address
                                 maxPacketSize = ep.maxPacketSize
-                                Log.i(TAG, "Found ISO OUT endpoint: address=0x${ep.address.toString(16)}, " +
-                                        "maxPacket=$maxPacketSize, interval=${ep.interval}")
                             }
-                            // Isochronous IN endpoint (feedback)
                             ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC &&
-                                    ep.direction == UsbConstants.USB_DIR_IN -> {
+                                ep.direction == UsbConstants.USB_DIR_IN -> {
                                 endpointFeedback = ep.address
-                                Log.i(TAG, "Found ISO IN (feedback) endpoint: address=0x${ep.address.toString(16)}, " +
-                                        "interval=${ep.interval}")
                             }
                         }
                     }
@@ -204,278 +151,302 @@ class UsbAudioDevice private constructor(private val context: Context) {
         }
 
         if (streamingInterface == null || endpointOut < 0) {
-            Log.e(TAG, "No suitable AudioStreaming interface/endpoint found")
             conn.close()
             return null
         }
 
-        // Claim the AudioControl interface (0) with force=true to disconnect kernel driver
         val controlInterface = (0 until device.interfaceCount)
-                .map { device.getInterface(it) }
-                .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_AUDIO && it.interfaceSubclass == 1 }
+            .map { device.getInterface(it) }
+            .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_AUDIO && it.interfaceSubclass == 1 }
 
         if (controlInterface != null) {
-            val claimed = conn.claimInterface(controlInterface, true)
-            Log.i(TAG, "Claimed AudioControl interface ${controlInterface.id} force=true: $claimed")
+            conn.claimInterface(controlInterface, true)
         }
 
-        // Claim the AudioStreaming interface with force=true to disconnect kernel driver (snd-usb-audio)
-        // NOTE: We claim the zero-bandwidth alt setting (alt=0). The actual streaming alt setting
-        // will be activated later via setInterface() which allocates USB bandwidth.
         val claimed = conn.claimInterface(streamingInterface, true)
-        Log.i(TAG, "Claimed AudioStreaming interface ${streamingInterface.id} force=true: $claimed " +
-                "(alt=${streamingInterface.alternateSetting}, endpoints=${streamingInterface.endpointCount})")
         if (!claimed) {
-            Log.e(TAG, "Failed to claim streaming interface — kernel driver may still be active")
             conn.close()
             return null
         }
         claimedInterface = streamingInterface
 
-        // Force alt=0 to stop any streaming left by kernel driver
         val zeroAlt = (0 until device.interfaceCount)
-                .map { device.getInterface(it) }
-                .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
-                        it.interfaceSubclass == 2 && it.alternateSetting == 0 }
+            .map { device.getInterface(it) }
+            .firstOrNull {
+                it.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
+                    it.interfaceSubclass == 2 && it.alternateSetting == 0
+            }
         if (zeroAlt != null) {
             conn.setInterface(zeroAlt)
-            Log.i(TAG, "Reset streaming to alt=0 (zero-bandwidth)")
         }
         Thread.sleep(100)
-
-        // Log all available alt settings for debugging
-        for (i in 0 until device.interfaceCount) {
-            val iface = device.getInterface(i)
-            if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO && iface.interfaceSubclass == 2) {
-                Log.d(TAG, "  AudioStreaming alt=${iface.alternateSetting}: " +
-                        "id=${iface.id}, endpoints=${iface.endpointCount}")
-            }
-        }
 
         val fd = conn.fileDescriptor
         val interfaceId = streamingInterface.id
 
-        Log.i(TAG, "Device opened: ${device.productName}, fd=$fd, " +
-                "iface=$interfaceId, epOut=0x${endpointOut.toString(16)}, " +
-                "epFb=0x${endpointFeedback.toString(16)}, " +
-                "maxPacket=$maxPacketSize, altSettings=$altSettingCount")
-
         connection = conn
         currentDevice = device
 
-        // Auto-detect Clock Source ID and best alt setting from USB descriptors
-        val clockSourceId = parseClockSourceId(conn)
-        val (bestAlt, bestBits) = parseBestAltSetting(conn)
-        Log.i(TAG, "Auto-detected: clockSourceId=0x${clockSourceId.toString(16)}, " +
-                "bestAlt=$bestAlt, bestBits=$bestBits")
-
         parseAudioControl(conn, controlInterface?.id ?: 0)
-        Log.i(TAG, "Auto-detected: ctrlIface=$ctrlInterface uac=$uacMajor hwVol=$hasHardwareVolume")
+        val clockSourceId = parseClockSourceId(conn)
+        parseClockSourceRates(conn, clockSourceId)
+        val (bestAlt, bestBits) = parseBestAltSetting(conn, maxPacketSize)
+
+        Log.i(
+            TAG,
+            "Opened ${device.productName}: uac=$uacMajor cs=0x${clockSourceId.toString(16)} " +
+                "bestAlt=$bestAlt bestBits=$bestBits alts=$parsedAllAltConfigs"
+        )
 
         val info = UsbAudioDeviceInfo(
-                connection = conn,
-                fd = fd,
-                deviceName = device.productName ?: "USB Audio Device",
-                interfaceId = interfaceId,
-                endpointOutAddress = endpointOut,
-                endpointFeedbackAddress = endpointFeedback,
-                maxPacketSize = maxPacketSize,
-                altSettingCount = altSettingCount,
-                clockSourceId = clockSourceId,
-                bestAltSetting = bestAlt,
-                bestBitDepth = bestBits
+            connection = conn,
+            fd = fd,
+            deviceName = device.productName ?: "USB Audio Device",
+            interfaceId = interfaceId,
+            endpointOutAddress = endpointOut,
+            endpointFeedbackAddress = endpointFeedback,
+            maxPacketSize = maxPacketSize,
+            altSettingCount = altSettingCount,
+            clockSourceId = clockSourceId,
+            bestAltSetting = bestAlt,
+            bestBitDepth = bestBits
         )
         cachedDeviceInfo = info
         return info
     }
 
-    /**
-     * Perform a USB device reset via native ioctl, then close and reopen.
-     * This clears any stale clock/endpoint state left by the kernel driver.
-     * After reset, the DAC reinitializes and will accept our SET_CUR.
-     */
     fun resetAndReopen() {
         val conn = connection ?: return
         val fd = conn.fileDescriptor
-
-        Log.i(TAG, "Performing REAL USBDEVFS_RESET on fd=$fd...")
-
-        // Real USB port reset via native ioctl — resets DAC clock state
-        val ret = UsbAudioStream.nativeUsbReset(fd)
-        Log.i(TAG, "USBDEVFS_RESET result: $ret")
-
-        // Reset releases all interface claims. The fd remains valid.
-        // Clear cache so openDevice re-claims, but KEEP the connection
-        // so the same fd is reused (native claims are on this fd).
+        UsbAudioStream.nativeUsbReset(fd)
         cachedDeviceInfo = null
         claimedInterface = null
-        // DO NOT close connection — the fd from reset+native claim must be reused
-        // The next openDevice() will see connection != null and skip re-opening
     }
 
-    /**
-     * Parse raw USB descriptors to find the UAC2 Clock Source entity ID.
-     * This is the entity that controls the DAC's sample rate.
-     *
-     * Scans the AudioControl interface descriptors for a CLOCK_SOURCE
-     * descriptor (bDescriptorSubtype = 0x0A) and returns its bClockID.
-     *
-     * @return Clock Source entity ID, or -1 if not found.
-     */
     private fun parseClockSourceId(conn: UsbDeviceConnection): Int {
         val raw = conn.rawDescriptors ?: return -1
-
         var i = 0
         var inAudioControl = false
 
         while (i + 1 < raw.size) {
             val bLength = raw[i].toInt() and 0xFF
-            if (bLength < 2) break
-            if (i + bLength > raw.size) break
-
+            if (bLength < 2 || i + bLength > raw.size) break
             val bDescriptorType = raw[i + 1].toInt() and 0xFF
 
-            // Interface descriptor (0x04)
             if (bDescriptorType == 0x04 && bLength >= 9) {
                 val bInterfaceClass = raw[i + 5].toInt() and 0xFF
                 val bInterfaceSubClass = raw[i + 6].toInt() and 0xFF
-                // AudioControl = class 1, subclass 1
                 inAudioControl = (bInterfaceClass == 1 && bInterfaceSubClass == 1)
             }
 
-            // CS_INTERFACE descriptor (0x24) inside AudioControl
-            if (inAudioControl && bDescriptorType == 0x24 && bLength >= 3) {
+            if (inAudioControl && bDescriptorType == 0x24 && bLength >= 5) {
                 val bDescriptorSubtype = raw[i + 2].toInt() and 0xFF
-                // CLOCK_SOURCE = 0x0A
-                if (bDescriptorSubtype == 0x0A && bLength >= 5) {
-                    val bClockID = raw[i + 3].toInt() and 0xFF
-                    Log.i(TAG, "parseClockSourceId: found CLOCK_SOURCE bClockID=0x${bClockID.toString(16)}")
-                    return bClockID
+                if (bDescriptorSubtype == 0x0A) {
+                    return raw[i + 3].toInt() and 0xFF
                 }
             }
-
             i += bLength
         }
-
-        Log.w(TAG, "parseClockSourceId: no CLOCK_SOURCE descriptor found")
         return -1
     }
 
-    /**
-     * Parse raw USB descriptors to find the best (highest bit depth) alt setting
-     * for the AudioStreaming interface.
-     *
-     * Scans AS Format Type I descriptors (CS_INTERFACE 0x02) for bBitResolution
-     * and returns the alt setting with the highest value.
-     *
-     * @return Pair(altSetting, bitDepth), or Pair(1, 16) as default.
-     */
-    /** Parsed alt setting: (altNumber, bitResolution) */
-    private var parsedAltSettings: List<Pair<Int, Int>> = emptyList()
+    private fun parseClockSourceRates(conn: UsbDeviceConnection, clockSourceId: Int) {
+        val discrete = HashSet<Int>()
+        val ranges = ArrayList<IntRange>()
+        if (clockSourceId > 0 && uacMajor >= 2) {
+            val wIndex = (clockSourceId shl 8) or ctrlInterface
+            val buf = ByteArray(2 + 12 * 32)
+            val ret = conn.controlTransfer(0xA1, 0x02, 0x0100, wIndex, buf, buf.size, 1000)
+            if (ret >= 14) {
+                val numSubRanges = u8(buf, 0) or (u8(buf, 1) shl 8)
+                for (r in 0 until numSubRanges) {
+                    val o = 2 + r * 12
+                    if (o + 11 >= ret) break
+                    val minHz = u8(buf, o) or (u8(buf, o + 1) shl 8) or
+                        (u8(buf, o + 2) shl 16) or (u8(buf, o + 3) shl 24)
+                    val maxHz = u8(buf, o + 4) or (u8(buf, o + 5) shl 8) or
+                        (u8(buf, o + 6) shl 16) or (u8(buf, o + 7) shl 24)
+                    val resHz = u8(buf, o + 8) or (u8(buf, o + 9) shl 8) or
+                        (u8(buf, o + 10) shl 16) or (u8(buf, o + 11) shl 24)
+                    if (minHz > 0 && maxHz >= minHz) {
+                        if (minHz == maxHz || resHz == 0) {
+                            discrete.add(minHz)
+                        } else {
+                            ranges.add(minHz..maxHz)
+                        }
+                    }
+                }
+            }
+        }
+        supportedDiscreteRates = discrete
+        supportedRateRanges = ranges
+        Log.i(TAG, "ClockSource rates: discrete=$discrete ranges=$ranges")
+    }
 
-    private fun parseBestAltSetting(conn: UsbDeviceConnection): Pair<Int, Int> {
+    private fun isClockRateSupported(rateHz: Int): Boolean {
+        if (supportedDiscreteRates.isEmpty() && supportedRateRanges.isEmpty()) return true
+        if (rateHz in supportedDiscreteRates) return true
+        return supportedRateRanges.any { rateHz in it }
+    }
+
+    private fun parseBestAltSetting(
+        conn: UsbDeviceConnection,
+        fallbackMaxPacket: Int
+    ): Pair<Int, Int> {
         val raw = conn.rawDescriptors ?: return Pair(1, 16)
-        val altSettings = mutableListOf<Pair<Int, Int>>()
+        val pcmAltSettings = mutableListOf<Pair<Int, Int>>()
+        val allConfigs = mutableListOf<StreamAltConfig>()
 
         var i = 0
         var currentAlt = 0
         var inAudioStreaming = false
+        var currentIsRawDsd = false
+        var currentBitResolution = 0
+        var currentMaxPacket = fallbackMaxPacket
+        var hasFormatDesc = false
+
         var bestAlt = 1
         var bestBits = 16
 
+        fun flushAlt() {
+            if (currentAlt > 0 && hasFormatDesc) {
+                val resolvedBits = if (currentIsRawDsd && currentBitResolution <= 8) 32 else currentBitResolution
+                allConfigs.add(
+                    StreamAltConfig(
+                        altSetting = currentAlt,
+                        bitDepth = resolvedBits,
+                        isRawDsd = currentIsRawDsd,
+                        maxPacketSize = currentMaxPacket
+                    )
+                )
+                if (!currentIsRawDsd && currentBitResolution > 0) {
+                    pcmAltSettings.add(Pair(currentAlt, currentBitResolution))
+                    if (currentBitResolution > bestBits) {
+                        bestBits = currentBitResolution
+                        bestAlt = currentAlt
+                    }
+                }
+            }
+        }
+
         while (i + 1 < raw.size) {
             val bLength = raw[i].toInt() and 0xFF
-            if (bLength < 2) break
-            if (i + bLength > raw.size) break
-
+            if (bLength < 2 || i + bLength > raw.size) break
             val bDescriptorType = raw[i + 1].toInt() and 0xFF
 
-            // Interface descriptor (0x04)
             if (bDescriptorType == 0x04 && bLength >= 9) {
+                flushAlt()
                 val bInterfaceClass = raw[i + 5].toInt() and 0xFF
                 val bInterfaceSubClass = raw[i + 6].toInt() and 0xFF
                 val bAlternateSetting = raw[i + 3].toInt() and 0xFF
                 inAudioStreaming = (bInterfaceClass == 1 && bInterfaceSubClass == 2)
-                if (inAudioStreaming) currentAlt = bAlternateSetting
-            }
-
-            // CS_INTERFACE (0x24) in AudioStreaming — Format Type I (subtype 0x02)
-            if (inAudioStreaming && bDescriptorType == 0x24 && bLength >= 6) {
+                currentAlt = if (inAudioStreaming) bAlternateSetting else 0
+                currentIsRawDsd = false
+                currentBitResolution = 0
+                currentMaxPacket = fallbackMaxPacket
+                hasFormatDesc = false
+            } else if (inAudioStreaming && currentAlt > 0 && bDescriptorType == 0x24 && bLength >= 4) {
                 val bDescriptorSubtype = raw[i + 2].toInt() and 0xFF
-                if (bDescriptorSubtype == 0x02) {
-                    val bSubslotSize = raw[i + 4].toInt() and 0xFF
-                    val bBitResolution = raw[i + 5].toInt() and 0xFF
-                    Log.i(TAG, "parseBestAltSetting: alt=$currentAlt subslotSize=$bSubslotSize bitResolution=$bBitResolution")
-
-                    if (currentAlt > 0) {
-                        altSettings.add(Pair(currentAlt, bBitResolution))
-                    }
-                    if (bBitResolution > bestBits && currentAlt > 0) {
-                        bestBits = bBitResolution
-                        bestAlt = currentAlt
-                    }
+                if (bDescriptorSubtype == 0x01 && bLength >= 10) {
+                    val bmFormats = u8(raw, i + 6) or (u8(raw, i + 7) shl 8) or
+                        (u8(raw, i + 8) shl 16) or (u8(raw, i + 9) shl 24)
+                    currentIsRawDsd = (bmFormats and UAC2_FORMAT_TYPE_I_RAW_DATA) != 0
+                } else if (bDescriptorSubtype == 0x02 && bLength >= 6) {
+                    currentBitResolution = u8(raw, i + 5)
+                    hasFormatDesc = true
+                }
+            } else if (inAudioStreaming && currentAlt > 0 && bDescriptorType == 0x05 && bLength >= 7) {
+                val epAddr = u8(raw, i + 2)
+                val epAttr = u8(raw, i + 3) and 0x03
+                if ((epAddr and 0x80) == 0 && epAttr == 0x01) {
+                    val rawMaxPkt = u8(raw, i + 4) or (u8(raw, i + 5) shl 8)
+                    val baseSize = rawMaxPkt and 0x07FF
+                    val mult = 1 + ((rawMaxPkt shr 11) and 0x03)
+                    currentMaxPacket = baseSize * mult
                 }
             }
 
             i += bLength
         }
+        flushAlt()
 
-        parsedAltSettings = altSettings
-        Log.i(TAG, "parseBestAltSetting: best alt=$bestAlt bits=$bestBits, all=$altSettings")
+        parsedAltSettings = pcmAltSettings
+        parsedAllAltConfigs = allConfigs
         return Pair(bestAlt, bestBits)
     }
 
     /**
-     * Find the alt setting that matches the given source bit depth exactly.
-     * If no exact match, returns the next higher bit depth.
-     * Fallback: returns the best (highest) alt setting.
-     *
-     * @return Pair(altSetting, bitDepth)
+     * Find UAC2 Native DSD (TYPE_I_RAW_DATA) alt setting if the connected DAC supports
+     * the given 1-bit DSD sample rate (e.g. 2822400, 5644800, 11289600, 22579200).
      */
+    fun findDsdAltSetting(dsdBitRate: Int): StreamAltConfig? {
+        val dsdCfg = parsedAllAltConfigs.firstOrNull { it.isRawDsd } ?: return null
+        if (dsdBitRate <= 0) return null
+
+        val wordRate = dsdBitRate / 32
+        if (!isClockRateSupported(wordRate) && !isClockRateSupported(dsdBitRate)) {
+            Log.i(TAG, "findDsdAltSetting($dsdBitRate): clock rate $wordRate/$dsdBitRate not in DAC range")
+            return null
+        }
+
+        val bytesPerMicroframe = ceil((dsdBitRate * 2.0 / 8.0) / 8000.0).toInt()
+        if (dsdCfg.maxPacketSize > 0 && bytesPerMicroframe > dsdCfg.maxPacketSize) {
+            Log.i(
+                TAG,
+                "findDsdAltSetting($dsdBitRate): packet $bytesPerMicroframe > maxPacket ${dsdCfg.maxPacketSize}"
+            )
+            return null
+        }
+
+        return dsdCfg
+    }
+
+    /**
+     * Configure UAC2 Clock Source for Native DSD playback.
+     * Standard UAC2 TYPE_I_RAW_DATA (DSD_U32) clocks at dsdBitRate / 32 (e.g. 352800 Hz for DSD256).
+     */
+    fun setDsdSampleRate(dsdBitRate: Int): Boolean {
+        val wordRate = dsdBitRate / 32
+        val preferRawBitRate = supportedDiscreteRates.contains(dsdBitRate) &&
+            !supportedDiscreteRates.contains(wordRate)
+        val primaryRate = if (preferRawBitRate) dsdBitRate else wordRate
+        val secondaryRate = if (preferRawBitRate) wordRate else dsdBitRate
+
+        if (setSampleRate(primaryRate)) return true
+        return setSampleRate(secondaryRate)
+    }
+
     fun findAltSettingForBitDepth(targetBitDepth: Int): Pair<Int, Int> {
         if (parsedAltSettings.isEmpty()) {
             val info = cachedDeviceInfo ?: return Pair(1, 16)
             return Pair(info.bestAltSetting, info.bestBitDepth)
         }
 
-        // Exact match
         val exact = parsedAltSettings.firstOrNull { it.second == targetBitDepth }
-        if (exact != null) {
-            Log.i(TAG, "findAltSettingForBitDepth($targetBitDepth): exact match alt=${exact.first}")
-            return exact
-        }
+        if (exact != null) return exact
 
-        // Next higher
         val higher = parsedAltSettings
-                .filter { it.second > targetBitDepth }
-                .minByOrNull { it.second }
-        if (higher != null) {
-            Log.i(TAG, "findAltSettingForBitDepth($targetBitDepth): next higher alt=${higher.first} bits=${higher.second}")
-            return higher
-        }
+            .filter { it.second > targetBitDepth }
+            .minByOrNull { it.second }
+        if (higher != null) return higher
 
-        // Fallback to best
-        val best = parsedAltSettings.maxByOrNull { it.second } ?: Pair(1, 16)
-        Log.i(TAG, "findAltSettingForBitDepth($targetBitDepth): fallback to best alt=${best.first} bits=${best.second}")
-        return best
+        return parsedAltSettings.maxByOrNull { it.second } ?: Pair(1, 16)
     }
 
     // ------------------------------------------------------------------------------------------
     // AudioControl topology + hardware volume (UAC1 and UAC2)
     // ------------------------------------------------------------------------------------------
 
-    /** AudioControl interface number (wIndex low byte for every class request). */
     @Volatile
     private var ctrlInterface: Int = 0
 
-    /** 1 = UAC1, 2 = UAC2. */
     @Volatile
     private var uacMajor: Int = 2
 
     private class VolumeControl(
         val unitId: Int,
-        val channels: IntArray,   // 0 = master, 1..n = logical channels
-        val minRaw: Int,          // 1/256 dB, signed
+        val channels: IntArray,
+        val minRaw: Int,
         val maxRaw: Int,
         val resRaw: Int
     )
@@ -483,7 +454,6 @@ class UsbAudioDevice private constructor(private val context: Context) {
     @Volatile
     private var volumeControl: VolumeControl? = null
 
-    /** True when the playback path of the open DAC has a host-programmable volume control. */
     val hasHardwareVolume: Boolean get() = volumeControl != null
 
     private val pendingVolumePercent = AtomicInteger(-1)
@@ -493,14 +463,8 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
     private fun u8(raw: ByteArray, idx: Int): Int = raw[idx].toInt() and 0xFF
     private fun s16(lo: Byte, hi: Byte): Int =
-            ((lo.toInt() and 0xFF) or (hi.toInt() shl 8)).toShort().toInt()
+        ((lo.toInt() and 0xFF) or (hi.toInt() shl 8)).toShort().toInt()
 
-    /**
-     * Walk the AudioControl descriptors once and build the entity graph:
-     * terminals, mixer/selector/feature units. The Feature Unit that is reachable from the
-     * USB-streaming input terminal (type 0x0101) and exposes a volume control is the playback
-     * volume. Works for UAC1 (volume = bit D1) and UAC2 (volume = bits D3..D2 == 0b11).
-     */
     private fun parseAudioControl(conn: UsbDeviceConnection, fallbackCtrlIface: Int) {
         volumeControl = null
         ctrlInterface = fallbackCtrlIface
@@ -508,8 +472,8 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
         class FeatureUnit(val id: Int, val volumeChannels: List<Int>)
 
-        val inputTypes = HashMap<Int, Int>()          // terminal id -> wTerminalType
-        val sources = HashMap<Int, IntArray>()        // entity id -> its source entity ids
+        val inputTypes = HashMap<Int, Int>()
+        val sources = HashMap<Int, IntArray>()
         val featureUnits = ArrayList<FeatureUnit>()
         var inAc = false
         var ctrl = -1
@@ -526,16 +490,16 @@ class UsbAudioDevice private constructor(private val context: Context) {
                 if (inAc && ctrl < 0) ctrl = u8(raw, i + 2)
             } else if (inAc && type == 0x24 && len >= 4) {
                 when (u8(raw, i + 2)) {
-                    0x01 -> if (len >= 5) major = u8(raw, i + 4)          // bcdADC high byte
+                    0x01 -> if (len >= 5) major = u8(raw, i + 4)
                     0x02 -> if (len >= 6) inputTypes[u8(raw, i + 3)] = u8(raw, i + 4) or (u8(raw, i + 5) shl 8)
                     0x03 -> if (len >= 8) sources[u8(raw, i + 3)] = intArrayOf(u8(raw, i + 7))
-                    0x04, 0x05 -> if (len >= 6) {                          // mixer / selector
+                    0x04, 0x05 -> if (len >= 6) {
                         val pins = u8(raw, i + 4)
                         if (i + 5 + pins <= i + len) {
                             sources[u8(raw, i + 3)] = IntArray(pins) { u8(raw, i + 5 + it) }
                         }
                     }
-                    0x06 -> if (len >= 7) {                                // feature unit
+                    0x06 -> if (len >= 7) {
                         val id = u8(raw, i + 3)
                         sources[id] = intArrayOf(u8(raw, i + 4))
                         val volCh = ArrayList<Int>()
@@ -545,7 +509,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
                                 val o = i + 5 + c * 4
                                 if (o + 3 >= i + len) break
                                 val word = u8(raw, o) or (u8(raw, o + 1) shl 8) or
-                                        (u8(raw, o + 2) shl 16) or (u8(raw, o + 3) shl 24)
+                                    (u8(raw, o + 2) shl 16) or (u8(raw, o + 3) shl 24)
                                 if (((word shr 2) and 0x3) == 0x3) volCh.add(c)
                             }
                         } else {
@@ -577,34 +541,22 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
         val unit = featureUnits.firstOrNull {
             it.volumeChannels.isNotEmpty() && fromUsbStreaming(it.id, HashSet())
-        }
-        if (unit == null) {
-            Log.i(TAG, "parseAudioControl: no playback volume control (uac=$uacMajor ctrlIface=$ctrlInterface)")
-            return
-        }
+        } ?: return
 
-        // Prefer the master channel; otherwise drive the first two logical channels together.
         val channels = if (0 in unit.volumeChannels) intArrayOf(0)
         else unit.volumeChannels.filter { it > 0 }.take(2).toIntArray()
         if (channels.isEmpty()) return
 
-        val range = readVolumeRange(conn, unit.id, channels[0])
-        if (range == null) {
-            Log.w(TAG, "parseAudioControl: volume range query failed for unit ${unit.id}, treating as no hw volume")
-            return
-        }
+        val range = readVolumeRange(conn, unit.id, channels[0]) ?: return
         volumeControl = VolumeControl(unit.id, channels, range[0], range[1], range[2])
-        Log.i(TAG, "parseAudioControl: hw volume unit=${unit.id} ch=${channels.toList()} " +
-                "range=${range[0] / 256f}..${range[1] / 256f} dB res=${range[2] / 256f} dB")
     }
 
-    /** @return [min, max, res] in 1/256 dB, or null if the DAC refuses the query. */
     private fun readVolumeRange(conn: UsbDeviceConnection, unitId: Int, channel: Int): IntArray? {
-        val wValue = (0x02 shl 8) or channel          // CS = VOLUME_CONTROL
+        val wValue = (0x02 shl 8) or channel
         val wIndex = (unitId shl 8) or ctrlInterface
         if (uacMajor >= 2) {
             val buf = ByteArray(2 + 6 * 16)
-            val ret = conn.controlTransfer(0xA1, 0x02, wValue, wIndex, buf, buf.size, 1000)  // GET_RANGE
+            val ret = conn.controlTransfer(0xA1, 0x02, wValue, wIndex, buf, buf.size, 1000)
             if (ret < 8) return null
             val n = (buf[0].toInt() and 0xFF) or ((buf[1].toInt() and 0xFF) shl 8)
             if (n <= 0) return null
@@ -623,21 +575,14 @@ class UsbAudioDevice private constructor(private val context: Context) {
         }
         val b = ByteArray(2)
         fun get(req: Int): Int? =
-                if (conn.controlTransfer(0xA1, req, wValue, wIndex, b, 2, 1000) >= 2) s16(b[0], b[1]) else null
-        val mn = get(0x82) ?: return null     // GET_MIN
-        val mx = get(0x83) ?: return null     // GET_MAX
-        val res = get(0x84) ?: 1              // GET_RES
+            if (conn.controlTransfer(0xA1, req, wValue, wIndex, b, 2, 1000) >= 2) s16(b[0], b[1]) else null
+        val mn = get(0x82) ?: return null
+        val mx = get(0x83) ?: return null
+        val res = get(0x84) ?: 1
         if (mx <= mn) return null
         return intArrayOf(mn, mx, if (res > 0) res else 1)
     }
 
-    /**
-     * Set the DAC's hardware volume from a 0..100 percentage. Non-blocking: control transfers run
-     * on a worker thread and rapid calls (volume key held down) are coalesced to the latest value.
-     * Linear in dB across the top [HW_VOLUME_RANGE_DB] of the DAC's range; 0% = DAC minimum.
-     *
-     * @return false if this DAC has no hardware volume.
-     */
     fun setHardwareVolumePercent(percent: Int): Boolean {
         if (volumeControl == null) return false
         pendingVolumePercent.set(percent.coerceIn(0, 100))
@@ -657,24 +602,22 @@ class UsbAudioDevice private constructor(private val context: Context) {
             val hi = vc.maxRaw
             val lo = maxOf(vc.minRaw, hi - HW_VOLUME_RANGE_DB * 256)
             val raw = lo + ((hi - lo) * (percent / 100f)).toInt()
-            // snap to the DAC's resolution, counted down from max
             val steps = Math.round((hi - raw).toFloat() / vc.resRaw)
             (hi - steps * vc.resRaw).coerceIn(vc.minRaw, vc.maxRaw)
         }
         val data = byteArrayOf((target and 0xFF).toByte(), ((target shr 8) and 0xFF).toByte())
         val wIndex = (vc.unitId shl 8) or ctrlInterface
         for (ch in vc.channels) {
-            val ret = conn.controlTransfer(0x21, 0x01, (0x02 shl 8) or ch, wIndex, data, 2, 1000)  // SET_CUR
-            if (ret < 0) Log.w(TAG, "hw volume SET_CUR failed ch=$ch ret=$ret")
+            conn.controlTransfer(0x21, 0x01, (0x02 shl 8) or ch, wIndex, data, 2, 1000)
         }
-        Log.d(TAG, "hw volume: $percent% -> ${target / 256f} dB")
     }
 
-    /**
-     * Close the USB device and release all resources.
-     */
     fun closeDevice() {
         cachedDeviceInfo = null
+        parsedAltSettings = emptyList()
+        parsedAllAltConfigs = emptyList()
+        supportedDiscreteRates = emptySet()
+        supportedRateRanges = emptyList()
         volumeControl = null
         pendingVolumePercent.set(-1)
         claimedInterface?.let { iface ->
@@ -684,22 +627,8 @@ class UsbAudioDevice private constructor(private val context: Context) {
         connection?.close()
         connection = null
         currentDevice = null
-        Log.i(TAG, "USB device closed")
     }
 
-    /**
-     * Set the sample rate on a UAC2 Clock Source entity via SET_CUR control transfer.
-     *
-     * Tries multiple common clock source entity IDs since we can't easily read
-     * the AudioControl descriptors from userspace on Android.
-     *
-     * UAC2 SET_CUR format:
-     *   bmRequestType = 0x21 (Host-to-Device, Class, Interface)
-     *   bRequest = 0x01 (SET_CUR)
-     *   wValue = (CS_SAM_FREQ_CONTROL << 8) | 0 = 0x0100
-     *   wIndex = (clockSourceEntityId << 8) | audioControlInterfaceNumber
-     *   data = 4-byte LE sample rate
-     */
     fun setSampleRate(sampleRateHz: Int): Boolean {
         val conn = connection ?: return false
 
@@ -709,145 +638,106 @@ class UsbAudioDevice private constructor(private val context: Context) {
         data[2] = ((sampleRateHz shr 16) and 0xFF).toByte()
         data[3] = ((sampleRateHz shr 24) and 0xFF).toByte()
 
-        // Use auto-detected clock source ID from USB descriptors.
-        // If not available, fall back to brute-force trying common IDs.
         val detectedId = cachedDeviceInfo?.clockSourceId ?: -1
         val clockSourceIds = if (detectedId > 0) {
-            intArrayOf(detectedId)  // use the one we parsed from descriptors
+            intArrayOf(detectedId)
         } else {
-            intArrayOf(0x05, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
-                    0x28, 0x29, 0x2A, 0x06, 0x07, 0x08,
-                    0x10, 0x11, 0x12, 0x20, 0x21, 0x22)
+            intArrayOf(
+                0x05, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
+                0x28, 0x29, 0x2A, 0x06, 0x07, 0x08,
+                0x10, 0x11, 0x12, 0x20, 0x21, 0x22
+            )
         }
 
         for (csId in clockSourceIds) {
-            val wIndex = (csId shl 8) or ctrlInterface  // entityId << 8 | AudioControl interface number
+            val wIndex = (csId shl 8) or ctrlInterface
             val ret = conn.controlTransfer(
-                    0x21,    // bmRequestType: Host-to-Device, Class, Interface
-                    0x01,    // bRequest: SET_CUR
-                    0x0100,  // wValue: CS_SAM_FREQ_CONTROL
-                    wIndex,
-                    data,
-                    data.size,
-                    1000     // timeout ms
+                0x21,
+                0x01,
+                0x0100,
+                wIndex,
+                data,
+                data.size,
+                1000
             )
             if (ret >= 0) {
-                Log.i(TAG, "setSampleRate($sampleRateHz Hz): SUCCESS with clockSourceId=0x${csId.toString(16)} (wIndex=0x${wIndex.toString(16)}, ret=$ret)")
+                Log.i(TAG, "setSampleRate($sampleRateHz Hz): SUCCESS cs=0x${csId.toString(16)}")
                 return true
             }
         }
 
-        Log.w(TAG, "setSampleRate($sampleRateHz Hz): all clock source IDs failed, DAC may auto-detect")
+        Log.w(TAG, "setSampleRate($sampleRateHz Hz): failed")
         return false
     }
 
-    /**
-     * Read the current sample rate from the DAC via UAC2 GET_CUR.
-     * This verifies whether our SET_CUR actually took effect.
-     */
     fun readSampleRate(): Int {
         val conn = connection ?: return -1
         val data = ByteArray(4)
 
         val detectedId = cachedDeviceInfo?.clockSourceId ?: -1
         val clockSourceIds = if (detectedId > 0) intArrayOf(detectedId)
-                else intArrayOf(0x05, 0x09, 0x0A, 0x0B, 0x0C, 0x28, 0x29)
+        else intArrayOf(0x05, 0x09, 0x0A, 0x0B, 0x0C, 0x28, 0x29)
         for (csId in clockSourceIds) {
             val wIndex = (csId shl 8) or ctrlInterface
             val ret = conn.controlTransfer(
-                    0xA1,    // bmRequestType: Device-to-Host, Class, Interface
-                    0x01,    // bRequest: GET_CUR (actually CUR is 0x01 for both)
-                    0x0100,  // wValue: CS_SAM_FREQ_CONTROL
-                    wIndex,
-                    data,
-                    data.size,
-                    1000
+                0xA1,
+                0x01,
+                0x0100,
+                wIndex,
+                data,
+                data.size,
+                1000
             )
             if (ret >= 4) {
-                val rate = (data[0].toInt() and 0xFF) or
-                        ((data[1].toInt() and 0xFF) shl 8) or
-                        ((data[2].toInt() and 0xFF) shl 16) or
-                        ((data[3].toInt() and 0xFF) shl 24)
-                Log.i(TAG, "readSampleRate: GET_CUR clockSourceId=0x${csId.toString(16)} " +
-                        "returned $rate Hz (raw=${data.joinToString(",") { "0x${(it.toInt() and 0xFF).toString(16)}" }})")
-                return rate
+                return (data[0].toInt() and 0xFF) or
+                    ((data[1].toInt() and 0xFF) shl 8) or
+                    ((data[2].toInt() and 0xFF) shl 16) or
+                    ((data[3].toInt() and 0xFF) shl 24)
             }
         }
-        Log.w(TAG, "readSampleRate: all GET_CUR attempts failed")
         return -1
     }
 
-    /**
-     * Read the CLOCK_VALID control from the DAC via UAC2 GET_CUR.
-     * This checks whether the Clock Source entity's clock is locked and stable
-     * after a sample rate change. Standard practice per UAC2 spec: verify clock after SET_CUR before proceeding.
-     *
-     * UAC2 spec: Clock Source descriptor, CS = 0x02 (CUR_CLOCK_VALID_CONTROL)
-     * Returns: true if clock is valid, false if not or on error.
-     */
     fun readClockValid(): Boolean {
         val conn = connection ?: return false
         val data = ByteArray(1)
 
         val detectedId = cachedDeviceInfo?.clockSourceId ?: -1
         val clockSourceIds = if (detectedId > 0) intArrayOf(detectedId)
-                else intArrayOf(0x05, 0x09, 0x0A, 0x0B, 0x0C, 0x28, 0x29)
+        else intArrayOf(0x05, 0x09, 0x0A, 0x0B, 0x0C, 0x28, 0x29)
         for (csId in clockSourceIds) {
             val wIndex = (csId shl 8) or ctrlInterface
             val ret = conn.controlTransfer(
-                    0xA1,    // bmRequestType: Device-to-Host, Class, Interface
-                    0x01,    // bRequest: GET_CUR
-                    0x0200,  // wValue: CS=0x02 (CLOCK_VALID_CONTROL), CN=0x00
-                    wIndex,
-                    data,
-                    data.size,
-                    1000
+                0xA1,
+                0x01,
+                0x0200,
+                wIndex,
+                data,
+                data.size,
+                1000
             )
             if (ret >= 1) {
-                val valid = data[0].toInt() and 0x01
-                Log.i(TAG, "readClockValid: clockSourceId=0x${csId.toString(16)} valid=$valid")
-                return valid == 1
+                return (data[0].toInt() and 0x01) == 1
             }
         }
-        Log.w(TAG, "readClockValid: all GET_CUR attempts failed")
         return false
     }
 
-    /**
-     * Set the alternate setting on the streaming interface via Java API.
-     * This may properly allocate USB bandwidth, which the native ioctl might not.
-     */
     fun setAltSetting(altSetting: Int): Boolean {
         val conn = connection ?: return false
         val device = currentDevice ?: return false
 
-        // Find the UsbInterface with the matching alt setting
         for (i in 0 until device.interfaceCount) {
             val iface = device.getInterface(i)
             if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
                 iface.interfaceSubclass == 2 &&
-                iface.alternateSetting == altSetting) {
+                iface.alternateSetting == altSetting
+            ) {
                 val result = conn.setInterface(iface)
-                Log.i(TAG, "setAltSetting($altSetting) via Java API: $result " +
-                        "(iface id=${iface.id}, endpoints=${iface.endpointCount})")
+                Log.i(TAG, "setAltSetting($altSetting): $result")
                 return result
             }
         }
-
-        Log.w(TAG, "setAltSetting($altSetting): no matching UsbInterface found, " +
-                "trying all AudioStreaming interfaces...")
-
-        // Fallback: try any AudioStreaming interface with matching alt
-        for (i in 0 until device.interfaceCount) {
-            val iface = device.getInterface(i)
-            if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
-                iface.interfaceSubclass == 2) {
-                Log.d(TAG, "  interface $i: id=${iface.id} alt=${iface.alternateSetting} " +
-                        "endpoints=${iface.endpointCount}")
-            }
-        }
-
         return false
     }
-
 }

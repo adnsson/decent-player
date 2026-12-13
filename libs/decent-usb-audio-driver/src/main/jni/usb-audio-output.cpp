@@ -37,14 +37,6 @@
 
 static inline float clampf(float v) { return v > 1.0f ? 1.0f : (v < -1.0f ? -1.0f : v); }
 
-// Bit-perfect float→int conversion matching FFmpeg's libswresample normalization.
-// FFmpeg normalizes: int / 2^N (e.g., int16 / 32768.0).
-// Reconversion: float × 2^N gives exact round-trip for 16-bit and 24-bit because:
-//   - 2^N is exactly representable in float32 (power of 2)
-//   - float32 has 24-bit mantissa, covering int16 (16-bit) and int24 (24-bit) exactly
-// Clamp after scaling to handle the asymmetry: -1.0 × 32768 = -32768 (valid min),
-// but +1.0 × 32768 = 32768 (exceeds max 32767, needs clamping).
-
 static void convertFloatToInt16(const float *src, uint8_t *dst, int n) {
     auto *out = reinterpret_cast<int16_t *>(dst);
     for (int i = 0; i < n; i++) {
@@ -54,6 +46,7 @@ static void convertFloatToInt16(const float *src, uint8_t *dst, int n) {
         out[i] = (int16_t)s;
     }
 }
+
 static void convertFloatToInt24(const float *src, uint8_t *dst, int n) {
     for (int i = 0; i < n; i++) {
         float s = clampf(src[i]) * 8388608.0f;
@@ -63,11 +56,10 @@ static void convertFloatToInt24(const float *src, uint8_t *dst, int n) {
         dst[i*3] = v & 0xFF; dst[i*3+1] = (v>>8) & 0xFF; dst[i*3+2] = (v>>16) & 0xFF;
     }
 }
+
 static void convertFloatToInt32(const float *src, uint8_t *dst, int n) {
     auto *out = reinterpret_cast<int32_t *>(dst);
     for (int i = 0; i < n; i++) {
-        // Use double: float32 can't represent 2147483648.0 exactly (needs 31 bits,
-        // float32 has 24-bit mantissa). Double has 53-bit mantissa — sufficient.
         double s = (double)clampf(src[i]) * 2147483648.0;
         if (s > 2147483647.0) s = 2147483647.0;
         if (s < -2147483648.0) s = -2147483648.0;
@@ -77,10 +69,6 @@ static void convertFloatToInt32(const float *src, uint8_t *dst, int n) {
 
 // ── Ring buffer management ──────────────────────────────────────────
 
-/**
- * Allocate all URB slots in the ring buffer.
- * Called once at stream creation. All memory stays alive until destroy.
- */
 static bool allocRing(UsbAudioContext *ctx) {
     size_t urbStructSize = sizeof(struct usbdevfs_urb) +
                            USB_AUDIO_PACKETS_PER_URB * sizeof(struct usbdevfs_iso_packet_desc);
@@ -90,7 +78,6 @@ static bool allocRing(UsbAudioContext *ctx) {
         ctx->ring[i].dataLength = 0;
         if (!ctx->ring[i].urb || !ctx->ring[i].buffer) {
             LOGE("allocRing: OOM at slot %d", i);
-            // Free what we allocated
             for (int j = 0; j <= i; j++) {
                 free(ctx->ring[j].urb);
                 free(ctx->ring[j].buffer);
@@ -102,9 +89,6 @@ static bool allocRing(UsbAudioContext *ctx) {
     return true;
 }
 
-/**
- * Free all URB slots. Called once at stream destruction.
- */
 static void freeRing(UsbAudioContext *ctx) {
     if (!ctx->ringAllocated) return;
     for (int i = 0; i < USB_AUDIO_NUM_URBS; i++) {
@@ -149,9 +133,6 @@ static double readFeedback(int fd, int ep) {
 
 // ── Continuous feedback ─────────────────────────────────────────────
 
-/**
- * Allocate and initialize the feedback URB (called once at creation).
- */
 static bool allocFeedbackUrb(UsbAudioContext *ctx) {
     size_t sz = sizeof(struct usbdevfs_urb) + sizeof(struct usbdevfs_iso_packet_desc);
     ctx->feedbackUrb = (struct usbdevfs_urb *)calloc(1, sz);
@@ -161,11 +142,6 @@ static bool allocFeedbackUrb(UsbAudioContext *ctx) {
     return true;
 }
 
-/**
- * Submit the feedback URB to read the DAC's async feedback endpoint.
- * The endpoint returns 4 bytes (Q16.16 format) reporting the DAC's
- * actual frames-per-microframe.
- */
 static bool submitFeedbackUrb(UsbAudioContext *ctx) {
     if (ctx->endpointFeedback <= 0 || !ctx->feedbackUrb || ctx->feedbackInFlight)
         return false;
@@ -189,16 +165,9 @@ static bool submitFeedbackUrb(UsbAudioContext *ctx) {
     return true;
 }
 
-/**
- * Normalize & validate raw feedback value against nominal frames-per-microframe.
- * Some UAC2 DACs (e.g. iBasso DC03 Pro) report Q16.16 feedback in frames per 1 ms
- * SOF frame (8x larger) instead of frames per 125 us microframe.
- * Returns normalized fpmf if within +/-2% of nominal, or 0.0 if invalid.
- */
 static double normalizeFeedbackFpmf(double rawFpmf, double nominalFpmf) {
     if (rawFpmf <= 0.0 || nominalFpmf <= 0.0) return 0.0;
 
-    // Handle 1ms-frame feedback quirk (8 microframes per 1ms)
     if (rawFpmf > nominalFpmf * 4.0) {
         rawFpmf /= 8.0;
     }
@@ -209,10 +178,6 @@ static double normalizeFeedbackFpmf(double rawFpmf, double nominalFpmf) {
     return 0.0;
 }
 
-/**
- * Process a completed feedback URB: parse the DAC's clock rate and
- * update calibratedFpmf for real-time clock tracking.
- */
 static int64_t g_feedbackCount = 0;
 
 static void handleFeedbackCompletion(UsbAudioContext *ctx) {
@@ -228,7 +193,6 @@ static void handleFeedbackCompletion(UsbAudioContext *ctx) {
 
         if (validFpmf > 0.0) {
             ctx->calibratedFpmf = validFpmf;
-            // Log only every 10000th feedback — logging in the audio path is expensive
             if (g_feedbackCount % 10000 == 0) {
                 LOGI("Feedback #%lld: fpmf=%.4f (%.1f Hz, raw=%.4f)",
                      (long long)g_feedbackCount, validFpmf, validFpmf * 8000.0, rawFpmf);
@@ -236,22 +200,15 @@ static void handleFeedbackCompletion(UsbAudioContext *ctx) {
         }
     }
 
-    // Resubmit for continuous tracking
     submitFeedbackUrb(ctx);
 }
 
 // ── ISO URB submission / reap ───────────────────────────────────────
 
-/**
- * Submit the URB at ring[submitIdx] with the given packet layout.
- * @param numPackets  Actual number of packets (no zero-length padding)
- * Returns 0 on success, -1 on error.
- */
 static int submitRingUrb(UsbAudioContext *ctx, const int *pktSizes, int numPackets, int totalBytes) {
     UrbSlot *slot = &ctx->ring[ctx->submitIdx];
     struct usbdevfs_urb *u = slot->urb;
 
-    // Clear the full URB struct including iso_frame_desc (stale actual_length/status)
     size_t clearSize = sizeof(struct usbdevfs_urb) +
                        numPackets * sizeof(struct usbdevfs_iso_packet_desc);
     memset(u, 0, clearSize);
@@ -279,35 +236,18 @@ static int submitRingUrb(UsbAudioContext *ctx, const int *pktSizes, int numPacke
     return 0;
 }
 
-/**
- * Reap the oldest submitted URB (at ring[reapIdx]).
- * ISO URBs with ISO_ASAP complete in FIFO order, so we always reap
- * the oldest one.
- *
- * IMPORTANT: REAPURBNDELAY returns ANY completed URB — audio or feedback.
- * If we get a feedback URB, we process it (update fpmf, resubmit) and
- * retry. This implements continuous real-time clock calibration on the
- * same thread as audio URB recycling — no second thread, no extra
- * synchronization.
- *
- * @param timeoutMs  Maximum wait in milliseconds
- * @return 0 = success (audio URB reaped), -1 = error, -2 = timeout
- */
 static int reapOldestUrb(UsbAudioContext *ctx, int timeoutMs) {
     struct usbdevfs_urb *c = nullptr;
 
-    // Poll with 125µs interval matching USB high-speed microframe timing.
-    int iterations = timeoutMs * 8;  // 8 iterations per ms (125µs each)
+    int iterations = timeoutMs * 8;
     for (int i = 0; i < iterations; i++) {
         int ret = ioctl(ctx->fd, USBDEVFS_REAPURBNDELAY, &c);
         if (ret == 0 && c != nullptr) {
-            // Check if this is a feedback URB (not an audio URB)
             if (c == ctx->feedbackUrb) {
                 handleFeedbackCompletion(ctx);
-                c = nullptr;  // retry — we need an audio URB
+                c = nullptr;
                 continue;
             }
-            // Audio URB reaped successfully
             ctx->reapIdx = (ctx->reapIdx + 1) % USB_AUDIO_NUM_URBS;
             ctx->urbsInFlight--;
             return 0;
@@ -316,22 +256,17 @@ static int reapOldestUrb(UsbAudioContext *ctx, int timeoutMs) {
             LOGE("reapOldestUrb: error errno=%d (%s)", errno, strerror(errno));
             return -1;
         }
-        usleep(125);  // 125µs = 1 USB microframe
+        usleep(125);
     }
-    return -2;  // timeout
+    return -2;
 }
 
-/**
- * Drain ALL in-flight URBs. Blocks until every URB is reaped or timeout.
- * @return Number of URBs successfully drained
- */
 static int drainAllUrbs(UsbAudioContext *ctx) {
     int drained = 0;
     int initialCount = ctx->urbsInFlight;
     LOGI("drainAllUrbs: draining %d URBs (feedback=%s)...",
          initialCount, ctx->feedbackInFlight ? "in-flight" : "idle");
 
-    // Discard the feedback URB first so it doesn't interfere with draining
     if (ctx->feedbackInFlight && ctx->feedbackUrb) {
         ioctl(ctx->fd, USBDEVFS_DISCARDURB, ctx->feedbackUrb);
         struct usbdevfs_urb *c = nullptr;
@@ -344,7 +279,6 @@ static int drainAllUrbs(UsbAudioContext *ctx) {
         ctx->feedbackInFlight = false;
     }
 
-    // Phase 1: try to reap naturally (URBs that completed normally)
     while (ctx->urbsInFlight > 0) {
         int result = reapOldestUrb(ctx, 500);
         if (result == 0) {
@@ -358,18 +292,12 @@ static int drainAllUrbs(UsbAudioContext *ctx) {
         LOGW("drainAllUrbs: %d/%d reaped naturally, discarding remaining %d",
              drained, initialCount, ctx->urbsInFlight);
 
-        // Phase 2: DISCARD all remaining URBs first
         int toDiscard = ctx->urbsInFlight;
         for (int i = 0; i < toDiscard; i++) {
             int slotIdx = (ctx->reapIdx + i) % USB_AUDIO_NUM_URBS;
             ioctl(ctx->fd, USBDEVFS_DISCARDURB, ctx->ring[slotIdx].urb);
         }
 
-        // Phase 3: Reap ALL pending completions from the event ring.
-        // CRITICAL: Don't match 1:1 with discards — REAPURBNDELAY returns
-        // completions from ANY endpoint in ANY order. We must drain the
-        // entire completion queue to prevent event ring accumulation that
-        // would corrupt future streams.
         int reaped = 0;
         for (int attempt = 0; attempt < 500 && reaped < toDiscard; attempt++) {
             struct usbdevfs_urb *c = nullptr;
@@ -380,14 +308,12 @@ static int drainAllUrbs(UsbAudioContext *ctx) {
                 LOGE("drainAllUrbs: reap error errno=%d", errno);
                 break;
             } else {
-                usleep(1000);  // 1ms
+                usleep(1000);
             }
         }
         LOGI("drainAllUrbs: discarded %d, reaped %d completions", toDiscard, reaped);
         drained += reaped;
 
-        // Phase 4: Flush any remaining stale completions (from previous
-        // sessions' leaked feedback URBs, etc.)
         for (int i = 0; i < 10; i++) {
             struct usbdevfs_urb *c = nullptr;
             if (ioctl(ctx->fd, USBDEVFS_REAPURBNDELAY, &c) == 0 && c != nullptr) {
@@ -399,7 +325,6 @@ static int drainAllUrbs(UsbAudioContext *ctx) {
         }
     }
 
-    // Reset ring to clean state
     ctx->urbsInFlight = 0;
     ctx->submitIdx = 0;
     ctx->reapIdx = 0;
@@ -410,7 +335,6 @@ static int drainAllUrbs(UsbAudioContext *ctx) {
 
 // ── JNI entry points ────────────────────────────────────────────────
 
-// Forward declaration (defined after integer padding functions, non-static for native-audio-engine)
 void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalBytes);
 
 extern "C" {
@@ -433,6 +357,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioCreate(
     ctx->bytesPerSample = bits / 8;
     ctx->bytesPerFrame = (bits / 8) * ch;
     ctx->maxPacketSize = maxPkt;
+    ctx->isDsd = false;
     ctx->running.store(false);
     ctx->softwareGain.store(1.0f);
     ctx->transferBuffer = nullptr;
@@ -464,6 +389,15 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioCreate(
     }
 
     return reinterpret_cast<jlong>(ctx);
+}
+
+JNIEXPORT void JNICALL
+Java_com_decent_usbaudio_UsbAudioStream_nativeSetDsdMode(
+        JNIEnv *, jobject, jlong h, jboolean isDsd) {
+    auto *ctx = reinterpret_cast<UsbAudioContext *>(h);
+    if (!ctx) return;
+    ctx->isDsd = (isDsd == JNI_TRUE);
+    LOGI("setDsdMode: isDsd=%d", ctx->isDsd ? 1 : 0);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -501,8 +435,6 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioStart(
     ctx->frameAccumulator = 0.0;
     ctx->residualBytes = 0;
 
-    // Initial calibration from the DAC's async feedback endpoint.
-    // Pipeline is empty here, so REAPURBNDELAY can only return the feedback URB.
     double nominalFpmf = ctx->sampleRate / 8000.0;
     ctx->calibratedFpmf = nominalFpmf;
 
@@ -518,15 +450,11 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioStart(
                  rawFb, nominalFpmf);
         }
 
-        // Start continuous feedback: submit a feedback URB that will be
-        // automatically recycled in the reap loop during streaming.
-        // The host controller schedules the feedback endpoint once per
-        // microframe (~1 ms effective interval).
         submitFeedbackUrb(ctx);
     }
 
-    LOGI("Start: rate=%d ch=%d bits=%d ring=%d slots×%dpkt fpmf=%.4f feedback=%s",
-         ctx->sampleRate, ctx->channelCount, ctx->bitDepth,
+    LOGI("Start: rate=%d ch=%d bits=%d isDsd=%d ring=%d slots×%dpkt fpmf=%.4f feedback=%s",
+         ctx->sampleRate, ctx->channelCount, ctx->bitDepth, ctx->isDsd ? 1 : 0,
          USB_AUDIO_NUM_URBS, USB_AUDIO_PACKETS_PER_URB,
          ctx->calibratedFpmf,
          ctx->feedbackInFlight ? "continuous" : "one-shot");
@@ -544,7 +472,6 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWrite(
     int totalFrames = totalSamples / ctx->channelCount;
     int totalBytes = totalSamples * ctx->bytesPerSample;
 
-    // Resize transfer buffer if needed
     if (!ctx->transferBuffer || ctx->transferBufferCapacity < totalBytes) {
         free(ctx->transferBuffer);
         ctx->transferBuffer = (uint8_t *)malloc(totalBytes);
@@ -556,7 +483,6 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWrite(
     static long writeCallCount = 0;
     writeCallCount++;
 
-    // Convert float PCM to target bit depth
     jfloat *f = env->GetFloatArrayElements(pcm, nullptr);
     if (!f) return;
     switch (ctx->bitDepth) {
@@ -567,7 +493,6 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWrite(
     }
     env->ReleaseFloatArrayElements(pcm, f, JNI_ABORT);
 
-    // Submit converted PCM to USB pipeline (shared with raw path)
     submitPcmToUrbs(ctx, ctx->transferBuffer, totalBytes);
 
     ctx->framesWritten += totalFrames;
@@ -575,13 +500,11 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWrite(
     clock_gettime(CLOCK_MONOTONIC, &writeEnd);
     long writeUs = (writeEnd.tv_sec - writeStart.tv_sec) * 1000000L +
                    (writeEnd.tv_nsec - writeStart.tv_nsec) / 1000L;
-    // Log every call that took > 10ms, or every 100th call
     if (writeUs > 10000 || writeCallCount % 100 == 0) {
         LOGI("nativeWrite #%ld: %d samples, %ldus (%.1fms), inflight=%d",
              writeCallCount, totalSamples, writeUs, writeUs / 1000.0, ctx->urbsInFlight);
     }
 
-    // Periodic logging (~once per second)
     if (ctx->framesWritten % ctx->sampleRate < (int64_t)totalFrames) {
         LOGI("Write: %lld frames (~%.0f sec) inflight=%d fpmf=%.4f (%.1f Hz)",
              (long long)ctx->framesWritten, (double)ctx->framesWritten/ctx->sampleRate,
@@ -685,34 +608,31 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbReset(
 
 // ── Integer padding (lossless, zero float) ──────────────────────────
 
-// 16-bit → 32-bit: shift left 16
 void padInt16ToInt32(const uint8_t *src, uint8_t *dst, int numSamples) {
     auto *out = reinterpret_cast<int32_t *>(dst);
     auto *in16 = reinterpret_cast<const int16_t *>(src);
     for (int i = 0; i < numSamples; i++) out[i] = (int32_t)in16[i] << 16;
 }
 
-// int32 (24-bit sign-extended from libFLAC) → 32-bit: shift left 8
 void shiftInt32From24(const uint8_t *src, uint8_t *dst, int numSamples) {
     auto *out = reinterpret_cast<int32_t *>(dst);
     auto *in32 = reinterpret_cast<const int32_t *>(src);
     for (int i = 0; i < numSamples; i++) out[i] = in32[i] << 8;
 }
 
-// 24-bit packed (3 bytes/sample) → 32-bit: read 3 bytes, sign-extend, shift left 8
 void padInt24ToInt32(const uint8_t *src, uint8_t *dst, int numSamples) {
     auto *out = reinterpret_cast<int32_t *>(dst);
     for (int i = 0; i < numSamples; i++) {
         int32_t s = src[i*3] | (src[i*3+1] << 8) | (src[i*3+2] << 16);
-        if (s & 0x800000) s |= 0xFF000000;  // sign-extend from 24 to 32 bits
-        out[i] = s << 8;  // shift to fill 32-bit range
+        if (s & 0x800000) s |= 0xFF000000;
+        out[i] = s << 8;
     }
 }
 
 // ── Software gain attenuation (in-place on URB buffer, zero malloc) ──
 
 static inline void applySoftwareGainInPlace(uint8_t *buf, int byteLen, int bitDepth, float gain) {
-    if (gain >= 0.9999f) return; // Bypass 100% bit-perfect saat volume 100%
+    if (gain >= 0.9999f) return;
     if (gain <= 0.00001f) {
         memset(buf, 0, byteLen);
         return;
@@ -753,13 +673,7 @@ static inline void applySoftwareGainInPlace(uint8_t *buf, int byteLen, int bitDe
 
 // ── Shared URB submission logic ─────────────────────────────────────
 
-/**
- * Submit PCM data (already in the target bit depth) to the USB pipeline.
- * Used by both nativeUsbAudioWrite (float path) and nativeUsbAudioWriteRaw.
- */
 void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalBytes) {
-    // Prepend any residual bytes from the previous call to avoid
-    // micro-discontinuities (pops) at buffer boundaries.
     const uint8_t *data = pcmData;
     int dataLen = totalBytes;
     uint8_t *mergedBuf = nullptr;
@@ -776,8 +690,6 @@ void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalByte
     }
 
     int offset = 0;
-    // Use calibrated fpmf from DAC's async feedback endpoint (read at start).
-    // This matches the DAC's actual hardware clock instead of the nominal rate.
     double fpmf = ctx->calibratedFpmf;
 
     while (offset < dataLen && ctx->running.load()) {
@@ -795,9 +707,6 @@ void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalByte
             int b = frames * ctx->bytesPerFrame;
 
             if (b > remaining) {
-                // Not enough data for a full packet — don't truncate.
-                // Save remaining data for next call to avoid short ISO packets
-                // that create silence microframes in the xHCI schedule.
                 break;
             }
 
@@ -807,10 +716,6 @@ void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalByte
         }
         if (numPackets <= 0 || urbBytes <= 0) break;
 
-        // Never submit short URBs (< full packet count). Short URBs create
-        // empty ISO microframes in the xHCI schedule — the DAC receives
-        // silence for those microframes → audible click/pop.
-        // Instead, save leftover data for the next write() call.
         if (numPackets < USB_AUDIO_PACKETS_PER_URB) {
             int leftover = dataLen - offset;
             if (leftover > 0 && leftover < (int)sizeof(ctx->residualBuffer)) {
@@ -837,7 +742,14 @@ void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalByte
 
         UrbSlot *slot = &ctx->ring[ctx->submitIdx];
         memcpy(slot->buffer, data + offset, urbBytes);
-        applySoftwareGainInPlace(slot->buffer, urbBytes, ctx->bitDepth, ctx->softwareGain.load(std::memory_order_relaxed));
+        if (!ctx->isDsd) {
+            applySoftwareGainInPlace(
+                slot->buffer,
+                urbBytes,
+                ctx->bitDepth,
+                ctx->softwareGain.load(std::memory_order_relaxed)
+            );
+        }
 
         if (submitRingUrb(ctx, pktSizes, numPackets, urbBytes) < 0) {
             LOGE("submitPcmToUrbs: submit failed, stopping stream");
@@ -848,8 +760,6 @@ void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalByte
         offset += urbBytes;
     }
 
-    // Save any leftover bytes for the next call.
-    // This catches sub-frame leftovers (the short-URB case is handled above).
     int leftover = dataLen - offset;
     if (leftover > 0 && leftover < (int)sizeof(ctx->residualBuffer) && ctx->residualBytes == 0) {
         memcpy(ctx->residualBuffer, data + offset, leftover);
@@ -859,9 +769,9 @@ void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalByte
     free(mergedBuf);
 }
 
-// ── Raw bytes write (no float, for libFLAC integer path) ────────────
+// ── Raw bytes write (no float, for libFLAC & Native DSD integer path) ──
 
-extern "C" {  // resume JNI functions
+extern "C" {
 
 JNIEXPORT void JNICALL
 Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
@@ -877,7 +787,6 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
     int totalFrames = totalSamples / ctx->channelCount;
     int outputBytes = totalSamples * ctx->bytesPerSample;
 
-    // Resize transfer buffer if needed
     if (!ctx->transferBuffer || ctx->transferBufferCapacity < outputBytes) {
         free(ctx->transferBuffer);
         ctx->transferBuffer = (uint8_t *)malloc(outputBytes);
@@ -887,17 +796,13 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
     jbyte *rawData = env->GetByteArrayElements(pcm, nullptr);
     if (!rawData) return;
 
-    // Bit-depth matching: pad input to DAC's bit depth (lossless integer ops)
     if (inputBitDepth == ctx->bitDepth) {
-        // Same bit depth: zero-copy
         memcpy(ctx->transferBuffer, rawData, inputBytes);
     } else if (inputBitDepth == 16 && ctx->bitDepth == 32) {
         padInt16ToInt32((uint8_t *)rawData, ctx->transferBuffer, totalSamples);
     } else if (inputBitDepth == 24 && ctx->bitDepth == 32) {
-        // 24-bit packed (3 bytes/sample) → 32-bit: sign-extend + shift left 8
         padInt24ToInt32((uint8_t *)rawData, ctx->transferBuffer, totalSamples);
     } else if (inputBitDepth == 32 && ctx->bitDepth == 32) {
-        // libFLAC 24-bit → PCM_32BIT (sign-extended): shift left 8 to fill 32-bit range
         shiftInt32From24((uint8_t *)rawData, ctx->transferBuffer, totalSamples);
     } else {
         LOGE("WriteRaw: unsupported bit-depth conversion %d → %d", inputBitDepth, ctx->bitDepth);
@@ -907,14 +812,14 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
 
     env->ReleaseByteArrayElements(pcm, rawData, JNI_ABORT);
 
-    // Submit to USB pipeline
     submitPcmToUrbs(ctx, ctx->transferBuffer, outputBytes);
 
     ctx->framesWritten += totalFrames;
     if (ctx->framesWritten % ctx->sampleRate < (int64_t)totalFrames) {
-        LOGI("WriteRaw: %lld frames (~%.0f sec) inflight=%d inputBits=%d fpmf=%.4f fb#%lld",
+        LOGI("WriteRaw: %lld frames (~%.0f sec) inflight=%d inputBits=%d isDsd=%d fpmf=%.4f fb#%lld",
              (long long)ctx->framesWritten, (double)ctx->framesWritten/ctx->sampleRate,
-             ctx->urbsInFlight, inputBitDepth, ctx->calibratedFpmf, (long long)g_feedbackCount);
+             ctx->urbsInFlight, inputBitDepth, ctx->isDsd ? 1 : 0,
+             ctx->calibratedFpmf, (long long)g_feedbackCount);
     }
 }
 
