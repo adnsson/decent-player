@@ -139,6 +139,9 @@ class UsbAudioSink(
     @Volatile
     private var pendingSeekTargetUs: Long = -1L
 
+    @Volatile
+    private var postSeekDropCount: Int = 0
+
     private var activeEnginePath: String? = null
 
     private val QUEUE_BACKPRESSURE_THRESHOLD = 16
@@ -285,6 +288,7 @@ class UsbAudioSink(
                 configureUsbBitPerfect(sr, ch, enc, isNativeDsdRequest, dsdBitRate, isDopRequest)
                 windowOffsetUs = -1L
                 usbStartMediaTimeNeedsInit = true
+                postSeekDropCount = 0
                 if (config.forceRouteToSpeaker) forceMediaToSpeaker()
                 val delegateFormat = if (isNativeDsdRequest || isDopRequest || inputFormat.sampleRate > 192000) {
                     inputFormat.buildUpon()
@@ -328,10 +332,17 @@ class UsbAudioSink(
                 if (seekTarget >= 0L && windowOffsetUs >= 0L) {
                     val relativePosUs = presentationTimeUs - windowOffsetUs
                     if (abs(relativePosUs - seekTarget) > 400_000L) {
-                        buffer.position(buffer.limit())
-                        return true
+                        if (postSeekDropCount < 6) {
+                            postSeekDropCount++
+                            buffer.position(buffer.limit())
+                            return true
+                        } else {
+                            Log.w(TAG, "Recalibrating windowOffset after seek: old=$windowOffsetUs new=${presentationTimeUs - seekTarget}")
+                            windowOffsetUs = presentationTimeUs - seekTarget
+                        }
                     }
                 }
+                postSeekDropCount = 0
                 pendingSeekTargetUs = -1L
                 usbStartMediaTimeUs = maxOf(0L, presentationTimeUs)
                 usbStartFramesWritten = stream.framesWritten
@@ -425,6 +436,7 @@ class UsbAudioSink(
         val accepted = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
         if (accepted && pendingSeekTargetUs >= 0L) {
             pendingSeekTargetUs = -1L
+            postSeekDropCount = 0
         }
         return accepted
     }
@@ -532,6 +544,7 @@ class UsbAudioSink(
         usbAudioStream?.flush()
         usbStartFramesWritten = usbAudioStream?.framesWritten ?: 0L
         usbStartMediaTimeNeedsInit = true
+        postSeekDropCount = 0
         handledEndOfStream = false
         if (nativeEngine?.isRunning == true) {
             engineNeedsInitialSeek = true
@@ -541,6 +554,8 @@ class UsbAudioSink(
 
     override fun reset() {
         pendingSeekTargetUs = -1L
+        pendingDiscontinuityPositionUs = -1L
+        postSeekDropCount = 0
         super.reset()
     }
 
@@ -841,9 +856,11 @@ class UsbAudioSink(
                 reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
             ) {
                 val targetUs = newPosition.positionMs.coerceAtLeast(0L) * 1000L
-                pendingDiscontinuityPositionUs = targetUs
                 initialPlayerPositionUs = targetUs
                 pendingSeekTargetUs = targetUs
+                postSeekDropCount = 0
+                pendingDiscontinuityPositionUs =
+                    if (oldPosition.mediaItemIndex != newPosition.mediaItemIndex) targetUs else -1L
             }
         }
 
@@ -853,9 +870,10 @@ class UsbAudioSink(
             val pending = pendingDiscontinuityPositionUs
             pendingDiscontinuityPositionUs = -1L
             pendingSeekTargetUs = -1L
+            postSeekDropCount = 0
 
             initialPlayerPositionUs = when {
-                pending >= 0L -> pending
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && pending >= 0L -> pending
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ->
                     (attachedPlayer?.currentPosition ?: 0L).coerceAtLeast(0L) * 1000L
                 else -> 0L
