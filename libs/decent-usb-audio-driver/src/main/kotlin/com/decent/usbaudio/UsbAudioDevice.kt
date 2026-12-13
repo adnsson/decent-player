@@ -109,7 +109,13 @@ class UsbAudioDevice private constructor(private val context: Context) {
         if (cached != null && connection != null) {
             // Cache hanya valid untuk perangkat yang sama. Saat DAC diganti (mis. iBasso ->
             // CX31993) tanpa closeDevice(), info lama (alt setting DSD, rate, fd) ikut terpakai.
-            if (currentDevice?.deviceId == device.deviceId) return cached
+            val cur = currentDevice
+            if (cur != null &&
+                cur.deviceId == device.deviceId &&
+                cur.vendorId == device.vendorId &&
+                cur.productId == device.productId &&
+                cur.deviceName == device.deviceName
+            ) return cached
             Log.i(TAG, "Device changed (${currentDevice?.productName} -> ${device.productName}), reopening")
         }
         closeDevice()

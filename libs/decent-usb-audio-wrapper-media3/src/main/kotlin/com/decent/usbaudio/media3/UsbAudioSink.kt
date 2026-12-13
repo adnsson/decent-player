@@ -590,7 +590,8 @@ class UsbAudioSink(
         encoding: Int,
         isNativeDsd: Boolean = false,
         dsdBitRate: Int = 0,
-        isDop: Boolean = false
+        isDop: Boolean = false,
+        retried: Boolean = false
     ) {
         if (sampleRate == currentSampleRate &&
             channelCount == currentChannelCount &&
@@ -658,6 +659,14 @@ class UsbAudioSink(
             Log.w(TAG, "setAlt(0) failed — stale fd, reopening device...")
             usbAudioDevice.closeDevice()
             stream.release()
+            if (!retried) {
+                // Alt setting, endpoint & rate tadi diambil dari info lama (mungkin DAC lain):
+                // hitung ulang dari nol dengan perangkat yang baru dibuka.
+                configureUsbBitPerfect(
+                    sampleRate, channelCount, encoding, isNativeDsd, dsdBitRate, isDop, retried = true
+                )
+                return
+            }
             deviceInfo = usbAudioDevice.openDevice(usbDevice)
             if (deviceInfo == null) {
                 Log.e(TAG, "Failed to reopen USB device")
