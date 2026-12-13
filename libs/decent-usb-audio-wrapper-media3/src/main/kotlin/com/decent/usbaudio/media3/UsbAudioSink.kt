@@ -140,9 +140,11 @@ class UsbAudioSink(
     private var activeEnginePath: String? = null
 
     private val QUEUE_BACKPRESSURE_THRESHOLD = 16
+    private val DSD_QUEUE_BACKPRESSURE_THRESHOLD = 12
 
     private fun backpressureThreshold(): Int =
-        if (currentIsNativeDsd || currentSampleRate > 96000) 4 else QUEUE_BACKPRESSURE_THRESHOLD
+        if (currentIsNativeDsd) DSD_QUEUE_BACKPRESSURE_THRESHOLD
+        else if (currentSampleRate > 96000) 8 else QUEUE_BACKPRESSURE_THRESHOLD
 
     @Volatile
     private var isPlaying = false
