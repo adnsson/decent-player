@@ -284,10 +284,17 @@ class UsbAudioDevice private constructor(private val context: Context) {
     }
 
     private fun isClockRateSupported(rateHz: Int): Boolean {
-        if (supportedDiscreteRates.isEmpty() && supportedRateRanges.isEmpty()) return true
+        if (rateHz <= 0) return false
+        if (supportedDiscreteRates.isEmpty() && supportedRateRanges.isEmpty()) {
+            return if (uacMajor < 2) rateHz <= 96000 else true
+        }
         if (rateHz in supportedDiscreteRates) return true
         return supportedRateRanges.any { rateHz in it }
     }
+
+    fun isSampleRateSupported(rateHz: Int): Boolean = isClockRateSupported(rateHz)
+
+    fun getBestPcmBitDepth(): Int = cachedDeviceInfo?.bestBitDepth ?: 16
 
     private fun parseBestAltSetting(
         conn: UsbDeviceConnection,

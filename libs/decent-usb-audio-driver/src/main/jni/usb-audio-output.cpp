@@ -663,7 +663,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbReset(
 
 } // extern "C" — pause for non-JNI functions used by native-audio-engine
 
-// ── Integer padding (lossless, zero float) ──────────────────────────
+// ── Integer padding & packing (lossless, zero float) ────────────────
 
 void padInt16ToInt32(const uint8_t *src, uint8_t *dst, int numSamples) {
     auto *out = reinterpret_cast<int32_t *>(dst);
@@ -683,6 +683,22 @@ void padInt24ToInt32(const uint8_t *src, uint8_t *dst, int numSamples) {
         int32_t s = src[i*3] | (src[i*3+1] << 8) | (src[i*3+2] << 16);
         if (s & 0x800000) s |= 0xFF000000;
         out[i] = s << 8;
+    }
+}
+
+void packInt32ToInt24(const uint8_t *src, uint8_t *dst, int numSamples) {
+    for (int i = 0; i < numSamples; i++) {
+        dst[i * 3]     = src[i * 4 + 1];
+        dst[i * 3 + 1] = src[i * 4 + 2];
+        dst[i * 3 + 2] = src[i * 4 + 3];
+    }
+}
+
+void packInt32ToInt16(const uint8_t *src, uint8_t *dst, int numSamples) {
+    auto *out = reinterpret_cast<int16_t *>(dst);
+    auto *in32 = reinterpret_cast<const int32_t *>(src);
+    for (int i = 0; i < numSamples; i++) {
+        out[i] = static_cast<int16_t>(in32[i] >> 16);
     }
 }
 
@@ -861,6 +877,10 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
         padInt16ToInt32((uint8_t *)rawData, ctx->transferBuffer, totalSamples);
     } else if (inputBitDepth == 24 && ctx->bitDepth == 32) {
         padInt24ToInt32((uint8_t *)rawData, ctx->transferBuffer, totalSamples);
+    } else if (inputBitDepth == 32 && ctx->bitDepth == 24) {
+        packInt32ToInt24((uint8_t *)rawData, ctx->transferBuffer, totalSamples);
+    } else if (inputBitDepth == 32 && ctx->bitDepth == 16) {
+        packInt32ToInt16((uint8_t *)rawData, ctx->transferBuffer, totalSamples);
     } else if (inputBitDepth == 32 && ctx->bitDepth == 32) {
         shiftInt32From24((uint8_t *)rawData, ctx->transferBuffer, totalSamples);
     } else {

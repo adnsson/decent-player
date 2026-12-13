@@ -12,6 +12,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.LoadControl
@@ -26,7 +27,7 @@ import java.nio.ByteBuffer
 import kotlin.math.abs
 
 /**
- * ExoPlayer [androidx.media3.exoplayer.audio.AudioSink] that sends PCM and Native DSD
+ * ExoPlayer [androidx.media3.exoplayer.audio.AudioSink] that sends PCM, DoP, and Native DSD
  * directly to a USB Audio Class 2.0 DAC via isochronous transfers, bypassing the entire
  * Android audio stack (AudioFlinger, AudioTrack, AAudio).
  */
@@ -117,6 +118,7 @@ class UsbAudioSink(
     private var currentSampleRate: Int = 0
     private var currentChannelCount: Int = 0
     private var currentIsNativeDsd: Boolean = false
+    private var currentIsDop: Boolean = false
     private var pendingVolume: Float = 1f
     private var delegateMuted: Boolean = false
     private var handleBufferCallCount: Long = 0
@@ -143,7 +145,7 @@ class UsbAudioSink(
     private val DSD_QUEUE_BACKPRESSURE_THRESHOLD = 12
 
     private fun backpressureThreshold(): Int =
-        if (currentIsNativeDsd) DSD_QUEUE_BACKPRESSURE_THRESHOLD
+        if (currentIsNativeDsd || currentIsDop) DSD_QUEUE_BACKPRESSURE_THRESHOLD
         else if (currentSampleRate > 96000) 8 else QUEUE_BACKPRESSURE_THRESHOLD
 
     @Volatile
@@ -160,9 +162,9 @@ class UsbAudioSink(
     @Volatile
     private var dacVolumePercent: Int = 100
 
-    /** Linear gain for DACs without hardware volume. 100% or Native DSD = 1f (bit-exact bypass). */
+    /** Linear gain for DACs without hardware volume. 100%, Native DSD, or DoP = 1f (bit-exact bypass). */
     private fun softwareGain(): Float {
-        if (hasHardwareVolume || currentIsNativeDsd) return 1f
+        if (hasHardwareVolume || currentIsNativeDsd || currentIsDop) return 1f
         val p = dacVolumePercent.coerceIn(0, 100) / 100f
         return if (p >= 1f) 1f else p * p
     }
@@ -198,6 +200,15 @@ class UsbAudioSink(
             }
             return usbAudioDevice.findDsdAltSetting(dsdBitRate) != null
         }
+        if (format.codecs == CODEC_DSD_DOP) {
+            if (!config.bitPerfectEnabled || format.channelCount != 2 || format.sampleRate <= 0) {
+                return false
+            }
+            val device = usbAudioDevice.findUsbAudioDevice() ?: return false
+            if (!usbAudioDevice.hasPermission(device)) return false
+            val info = usbAudioDevice.openDevice(device) ?: return false
+            return info.bestBitDepth >= 24 && usbAudioDevice.isSampleRateSupported(format.sampleRate)
+        }
         val mime = format.sampleMimeType
         if (mime == MIME_DSD_LSBF_PLANAR || mime == MIME_DSD_MSBF_PLANAR) {
             if (!config.bitPerfectEnabled || format.channelCount != 2 || format.sampleRate <= 0) {
@@ -205,10 +216,18 @@ class UsbAudioSink(
             }
             val device = usbAudioDevice.findUsbAudioDevice() ?: return false
             if (!usbAudioDevice.hasPermission(device)) return false
-            if (usbAudioDevice.findDsdAltSetting(format.sampleRate) == null) {
+            val info = usbAudioDevice.openDevice(device) ?: return false
+            val hasNative = usbAudioDevice.findDsdAltSetting(format.sampleRate) != null
+            val dopRate = format.sampleRate / 16
+            val hasDop = info.bestBitDepth >= 24 && dopRate > 0 && usbAudioDevice.isSampleRateSupported(dopRate)
+            return hasNative || hasDop
+        }
+        if (mime == MimeTypes.AUDIO_RAW && config.bitPerfectEnabled && format.sampleRate > 0) {
+            val device = usbAudioDevice.findUsbAudioDevice()
+            if (device != null && usbAudioDevice.hasPermission(device)) {
                 usbAudioDevice.openDevice(device)
+                return usbAudioDevice.isSampleRateSupported(format.sampleRate)
             }
-            return usbAudioDevice.findDsdAltSetting(format.sampleRate) != null
         }
         return super.supportsFormat(format)
     }
@@ -251,22 +270,23 @@ class UsbAudioSink(
         val sr = inputFormat.sampleRate.takeIf { it > 0 }
         val ch = inputFormat.channelCount.takeIf { it > 0 }
         val isNativeDsdRequest = inputFormat.codecs == CODEC_DSD_NATIVE
+        val isDopRequest = inputFormat.codecs == CODEC_DSD_DOP
         val dsdBitRate = if (isNativeDsdRequest) inputFormat.sampleRate * 32 else 0
 
         Log.i(TAG, "configure: pcmEncoding=${when(enc) {
             C.ENCODING_PCM_FLOAT -> "FLOAT"; C.ENCODING_PCM_16BIT -> "16BIT"
             C.ENCODING_PCM_24BIT -> "24BIT"; C.ENCODING_PCM_32BIT -> "32BIT"
             else -> "UNKNOWN($enc)"
-        }} rate=${inputFormat.sampleRate} ch=${inputFormat.channelCount} nativeDsd=$isNativeDsdRequest")
+        }} rate=${inputFormat.sampleRate} ch=${inputFormat.channelCount} nativeDsd=$isNativeDsdRequest dop=$isDopRequest")
 
         if (config.bitPerfectEnabled && sr != null && ch != null) {
             val device = usbAudioDevice.findUsbAudioDevice()
             if (device != null && usbAudioDevice.hasPermission(device)) {
-                configureUsbBitPerfect(sr, ch, enc, isNativeDsdRequest, dsdBitRate)
+                configureUsbBitPerfect(sr, ch, enc, isNativeDsdRequest, dsdBitRate, isDopRequest)
                 windowOffsetUs = -1L
                 usbStartMediaTimeNeedsInit = true
                 if (config.forceRouteToSpeaker) forceMediaToSpeaker()
-                val delegateFormat = if (isNativeDsdRequest || inputFormat.sampleRate > 192000) {
+                val delegateFormat = if (isNativeDsdRequest || isDopRequest || inputFormat.sampleRate > 192000) {
                     inputFormat.buildUpon()
                         .setSampleRate(48000)
                         .setCodecs(null)
@@ -391,7 +411,7 @@ class UsbAudioSink(
                     snapshot.get(rawBytes)
                     if (handleBufferCallCount <= 3) {
                         val bps = PcmUtils.bytesPerSample(currentEncoding)
-                        Log.i(TAG, "handleBuffer #$handleBufferCallCount: RAW ${bps*8}bit bytes=$remaining isDsd=$currentIsNativeDsd")
+                        Log.i(TAG, "handleBuffer #$handleBufferCallCount: RAW ${bps*8}bit bytes=$remaining isDsd=$currentIsNativeDsd isDop=$currentIsDop")
                     }
                     thread.enqueueRaw(rawBytes, currentEncoding)
                 }
@@ -529,22 +549,26 @@ class UsbAudioSink(
         super.release()
     }
 
-    // ── USB bit-perfect configuration (PCM & Native DSD) ────────────
+    // ── USB bit-perfect configuration (PCM, DoP & Native DSD) ─────────
 
     private fun configureUsbBitPerfect(
         sampleRate: Int,
         channelCount: Int,
         encoding: Int,
         isNativeDsd: Boolean = false,
-        dsdBitRate: Int = 0
+        dsdBitRate: Int = 0,
+        isDop: Boolean = false
     ) {
         if (sampleRate == currentSampleRate &&
             channelCount == currentChannelCount &&
             isNativeDsd == currentIsNativeDsd &&
             usbAudioStream?.isAlive == true
         ) {
+            currentIsDop = isDop
+            usbAudioStream?.setDopMode(isDop)
             usbStartFramesWritten = usbAudioStream?.framesWritten ?: 0L
-            Log.d(TAG, "USB stream cached for rate=$sampleRate ch=$channelCount dsd=$isNativeDsd — reusing")
+            applyDacVolume()
+            Log.d(TAG, "USB stream cached for rate=$sampleRate ch=$channelCount dsd=$isNativeDsd dop=$isDop — reusing")
             return
         }
 
@@ -566,7 +590,12 @@ class UsbAudioSink(
         val bitDepth = if (isNativeDsd) 32 else deviceInfo.bestBitDepth
         val altSetting = dsdConfig?.altSetting ?: deviceInfo.bestAltSetting
         val maxPkt = dsdConfig?.maxPacketSize ?: deviceInfo.maxPacketSize
-        Log.i(TAG, "Bit-perfect: mode=${if (isNativeDsd) "NATIVE_DSD($dsdBitRate)" else "PCM"} " +
+        val modeLabel = when {
+            isNativeDsd -> "NATIVE_DSD($dsdBitRate)"
+            isDop -> "DoP($sampleRate)"
+            else -> "PCM"
+        }
+        Log.i(TAG, "Bit-perfect: mode=$modeLabel " +
                 "source=${trackBitDepth}bit → alt=$altSetting usb=${bitDepth}bit " +
                 "clockSource=0x${deviceInfo.clockSourceId.toString(16)}")
 
@@ -616,6 +645,7 @@ class UsbAudioSink(
         Log.i(TAG, "Step 1: setAlt(0) — old ISO ring freed")
 
         stream.setDsdMode(isNativeDsd)
+        stream.setDopMode(isDop)
 
         if (isNativeDsd) {
             usbAudioDevice.setDsdSampleRate(dsdBitRate)
@@ -624,7 +654,7 @@ class UsbAudioSink(
         }
 
         val clockValid = usbAudioDevice.readClockValid()
-        Log.i(TAG, "Step 2-3: SET_CUR=$sampleRate (dsd=$isNativeDsd/$dsdBitRate), CLOCK_VALID=$clockValid")
+        Log.i(TAG, "Step 2-3: SET_CUR=$sampleRate (dsd=$isNativeDsd/$dsdBitRate dop=$isDop), CLOCK_VALID=$clockValid")
 
         usbAudioDevice.setAltSetting(0)
         Log.i(TAG, "Step 4: setAlt(0) again — defensive reset")
@@ -645,12 +675,13 @@ class UsbAudioSink(
         currentSampleRate = sampleRate
         currentChannelCount = channelCount
         currentIsNativeDsd = isNativeDsd
+        currentIsDop = isDop
         muteDelegateIfNeeded()
 
         startNativeEngineIfFlac(stream)
         applyDacVolume()
 
-        Log.i(TAG, "USB bit-perfect stream ACTIVE: mode=${if (isNativeDsd) "NATIVE_DSD($dsdBitRate)" else "PCM"} " +
+        Log.i(TAG, "USB bit-perfect stream ACTIVE: mode=$modeLabel " +
                 "rate=$sampleRate ch=$channelCount bits=$bitDepth device=${deviceInfo.deviceName}")
     }
 
@@ -662,7 +693,7 @@ class UsbAudioSink(
         usbStreamingThread = null
 
         val path = currentTrackPath
-        if (!currentIsNativeDsd && path != null && path.lowercase().endsWith(".flac")) {
+        if (!currentIsNativeDsd && !currentIsDop && path != null && path.lowercase().endsWith(".flac")) {
             val engine = NativeAudioEngine()
             try {
                 val fd = android.os.ParcelFileDescriptor.open(
@@ -700,7 +731,7 @@ class UsbAudioSink(
             it.gain = softwareGain()
             it.start(startPaused = !isPlaying)
         }
-        Log.i(TAG, "Using ExoPlayer pipeline (${trackBitDepth}-bit, isDsd=$currentIsNativeDsd)")
+        Log.i(TAG, "Using ExoPlayer pipeline (${trackBitDepth}-bit, isDsd=$currentIsNativeDsd, isDop=$currentIsDop)")
     }
 
     // ── USB stream release ──────────────────────────────────────────
@@ -711,6 +742,7 @@ class UsbAudioSink(
         currentSampleRate = 0
         currentChannelCount = 0
         currentIsNativeDsd = false
+        currentIsDop = false
         trackBitDepth = 0
         usbStartFramesWritten = 0L
 
@@ -888,6 +920,7 @@ class UsbAudioSink(
         const val MIME_DSD_LSBF_PLANAR = "audio/dsd-lsbf-planar"
         const val MIME_DSD_MSBF_PLANAR = "audio/dsd-msbf-planar"
         const val CODEC_DSD_NATIVE = "dsd-native"
+        const val CODEC_DSD_DOP = "dsd-dop"
 
         @JvmStatic
         @OptIn(UnstableApi::class)

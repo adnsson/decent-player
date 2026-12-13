@@ -3,7 +3,7 @@ package com.decent.usbaudio
 import android.util.Log
 
 /**
- * JNI handle for a direct USB audio output stream (PCM & Native DSD).
+ * JNI handle for a direct USB audio output stream (PCM, DoP & Native DSD).
  */
 class UsbAudioStream(
     fd: Int,
@@ -18,6 +18,9 @@ class UsbAudioStream(
 
     var nativeHandle: Long = 0L
         private set
+
+    @Volatile
+    private var isDopMode: Boolean = false
 
     init {
         nativeHandle = nativeUsbAudioCreate(
@@ -39,8 +42,18 @@ class UsbAudioStream(
         get() = if (nativeHandle != 0L) nativeGetFramesWritten(nativeHandle) else 0L
 
     fun setDsdMode(isDsd: Boolean) {
+        if (isDsd) {
+            isDopMode = false
+        }
         if (nativeHandle == 0L) return
         nativeSetDsdMode(nativeHandle, isDsd)
+    }
+
+    fun setDopMode(isDop: Boolean) {
+        isDopMode = isDop
+        if (isDop && nativeHandle != 0L) {
+            nativeSetSoftwareGain(nativeHandle, 1.0f)
+        }
     }
 
     fun setAltSetting(altSetting: Int): Boolean {
@@ -55,7 +68,8 @@ class UsbAudioStream(
 
     fun setSoftwareGain(gain: Float) {
         if (nativeHandle == 0L) return
-        nativeSetSoftwareGain(nativeHandle, gain.coerceIn(0f, 1f))
+        val effectiveGain = if (isDopMode) 1.0f else gain.coerceIn(0f, 1f)
+        nativeSetSoftwareGain(nativeHandle, effectiveGain)
     }
 
     fun start(): Boolean {
@@ -71,10 +85,14 @@ class UsbAudioStream(
     fun writeRaw(pcmBuffer: ByteArray, encoding: Int) {
         if (nativeHandle == 0L) return
         val inputBitDepth = when (encoding) {
-            2 -> 16    // C.ENCODING_PCM_16BIT
-            0x15 -> 24 // C.ENCODING_PCM_24BIT
-            0x16 -> 32 // C.ENCODING_PCM_32BIT
-            else -> return
+            2 -> 16             // C.ENCODING_PCM_16BIT
+            0x15 -> 24          // C.ENCODING_PCM_24BIT
+            0x50000000 -> 24    // C.ENCODING_PCM_24BIT_PACKED
+            0x16 -> 32          // C.ENCODING_PCM_32BIT
+            else -> {
+                Log.w(TAG, "writeRaw: unsupported encoding=$encoding")
+                return
+            }
         }
         nativeUsbAudioWriteRaw(nativeHandle, pcmBuffer, inputBitDepth)
     }
@@ -96,6 +114,7 @@ class UsbAudioStream(
 
     fun release() {
         if (nativeHandle == 0L) return
+        isDopMode = false
         nativeUsbAudioDestroy(nativeHandle)
         nativeHandle = 0L
         Log.i(TAG, "UsbAudioStream released")
