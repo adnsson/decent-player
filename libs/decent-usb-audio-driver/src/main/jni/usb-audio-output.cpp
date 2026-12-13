@@ -33,7 +33,7 @@
 // 2 = Bit-reverse per byte (LSBF -> MSBF)
 // 3 = Keduanya (Byte-swap + Bit-reverse)
 #ifndef DSD_PACK_MODE
-#define DSD_PACK_MODE 1
+#define DSD_PACK_MODE 0
 #endif
 
 #define TAG "UsbAudioOutput"
