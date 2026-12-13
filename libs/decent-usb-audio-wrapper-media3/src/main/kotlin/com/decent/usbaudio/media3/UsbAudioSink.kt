@@ -235,6 +235,13 @@ class UsbAudioSink(
         return super.supportsFormat(format)
     }
 
+    private fun failIfDsdPassthrough(isDsdPassthrough: Boolean, format: Format) {
+        if (isDsdPassthrough) {
+            Log.e(TAG, "DSD native/DoP butuh DAC USB aktif — ditolak agar tidak bocor ke speaker")
+            throw AudioSink.ConfigurationException("DSD native/DoP requires an active USB DAC", format)
+        }
+    }
+
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
         val enc = inputFormat.pcmEncoding
         if (enc != Format.NO_VALUE) currentEncoding = enc
@@ -274,6 +281,7 @@ class UsbAudioSink(
         val ch = inputFormat.channelCount.takeIf { it > 0 }
         val isNativeDsdRequest = inputFormat.codecs == CODEC_DSD_NATIVE
         val isDopRequest = inputFormat.codecs == CODEC_DSD_DOP
+        val isDsdPassthrough = isNativeDsdRequest || isDopRequest
         val dsdBitRate = if (isNativeDsdRequest) inputFormat.sampleRate * 32 else 0
 
         Log.i(TAG, "configure: pcmEncoding=${when(enc) {
@@ -286,26 +294,37 @@ class UsbAudioSink(
             val device = usbAudioDevice.findUsbAudioDevice()
             if (device != null && usbAudioDevice.hasPermission(device)) {
                 configureUsbBitPerfect(sr, ch, enc, isNativeDsdRequest, dsdBitRate, isDopRequest)
-                windowOffsetUs = -1L
-                usbStartMediaTimeNeedsInit = true
-                postSeekDropCount = 0
-                if (config.forceRouteToSpeaker) forceMediaToSpeaker()
-                val delegateFormat = if (isNativeDsdRequest || isDopRequest || inputFormat.sampleRate > 192000) {
-                    inputFormat.buildUpon()
-                        .setSampleRate(48000)
-                        .setCodecs(null)
-                        .build()
-                } else {
-                    inputFormat
+                if (usbAudioStream?.isAlive == true) {
+                    windowOffsetUs = -1L
+                    usbStartMediaTimeNeedsInit = true
+                    postSeekDropCount = 0
+                    if (config.forceRouteToSpeaker) forceMediaToSpeaker()
+                    val delegateFormat = if (isDsdPassthrough || inputFormat.sampleRate > 192000) {
+                        inputFormat.buildUpon()
+                            .setSampleRate(48000)
+                            .setCodecs(null)
+                            .build()
+                    } else {
+                        inputFormat
+                    }
+                    super.configure(delegateFormat, specifiedBufferSize, outputChannels)
+                    muteDelegateIfNeeded()
+                    Log.i(TAG, "Delegate configured (muted, routed to speaker)")
+                    return
                 }
-                super.configure(delegateFormat, specifiedBufferSize, outputChannels)
-                muteDelegateIfNeeded()
-                Log.i(TAG, "Delegate configured (muted, routed to speaker)")
-                return
+                // Stream USB gagal dibuat (mis. rate tidak didukung DAC).
+                failIfDsdPassthrough(isDsdPassthrough, inputFormat)
+                // PCM biasa: jangan bisukan delegate, biarkan audio sistem yang bunyi.
+                Log.w(TAG, "USB bit-perfect tidak aktif untuk rate=$sr — fallback ke audio sistem")
+                clearForcedRouting()
+                unmuteDelegateIfNeeded()
             } else if (device != null) {
                 Log.w(TAG, "USB DAC found but no permission")
             }
         }
+
+        // Tanpa jalur USB, bit DSD mentah/DoP tidak boleh sampai ke speaker (hissing keras).
+        failIfDsdPassthrough(isDsdPassthrough, inputFormat)
 
         super.configure(inputFormat, specifiedBufferSize, outputChannels)
 
@@ -593,6 +612,11 @@ class UsbAudioSink(
         var deviceInfo = usbAudioDevice.openDevice(usbDevice)
         if (deviceInfo == null) {
             Log.e(TAG, "Failed to open USB device")
+            return
+        }
+
+        if (!isNativeDsd && !usbAudioDevice.isSampleRateSupported(sampleRate)) {
+            Log.w(TAG, "DAC tidak mendukung $sampleRate Hz — USB bit-perfect dilewati")
             return
         }
 
