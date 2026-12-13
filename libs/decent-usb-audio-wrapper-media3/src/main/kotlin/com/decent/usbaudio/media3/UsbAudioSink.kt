@@ -198,9 +198,8 @@ class UsbAudioSink(
             val device = usbAudioDevice.findUsbAudioDevice() ?: return false
             if (!usbAudioDevice.hasPermission(device)) return false
             val dsdBitRate = format.sampleRate * 32
-            if (usbAudioDevice.findDsdAltSetting(dsdBitRate) == null) {
-                usbAudioDevice.openDevice(device)
-            }
+            // Selalu validasi lewat openDevice: cache lama bisa milik DAC yang sudah dicabut.
+            usbAudioDevice.openDevice(device) ?: return false
             return usbAudioDevice.findDsdAltSetting(dsdBitRate) != null
         }
         if (format.codecs == CODEC_DSD_DOP) {
@@ -700,6 +699,12 @@ class UsbAudioSink(
 
         val altResult = usbAudioDevice.setAltSetting(altSetting)
         Log.i(TAG, "Step 5: setAlt($altSetting): $altResult — new ISO ring allocated")
+        if (!altResult) {
+            // Tanpa alt setting aktif tidak ada ISO ring: stream akan "hidup" tapi senyap.
+            Log.e(TAG, "setAlt($altSetting) gagal — stream dibatalkan")
+            stream.release()
+            return
+        }
 
         Thread.sleep(50)
 

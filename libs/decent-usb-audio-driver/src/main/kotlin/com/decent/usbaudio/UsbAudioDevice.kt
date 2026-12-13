@@ -107,7 +107,10 @@ class UsbAudioDevice private constructor(private val context: Context) {
     fun openDevice(device: UsbDevice): UsbAudioDeviceInfo? {
         val cached = cachedDeviceInfo
         if (cached != null && connection != null) {
-            return cached
+            // Cache hanya valid untuk perangkat yang sama. Saat DAC diganti (mis. iBasso ->
+            // CX31993) tanpa closeDevice(), info lama (alt setting DSD, rate, fd) ikut terpakai.
+            if (currentDevice?.deviceId == device.deviceId) return cached
+            Log.i(TAG, "Device changed (${currentDevice?.productName} -> ${device.productName}), reopening")
         }
         closeDevice()
         val conn = usbManager.openDevice(device)
