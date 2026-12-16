@@ -660,17 +660,9 @@ class UsbAudioDevice private constructor(private val context: Context) {
             }
             // Reset bus USB agar driver kernel snd-usb-audio otomatis menempel kembali tanpa cabut-colok DAC
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    conn.resetDevice()
-                } else {
-                    UsbAudioStream.nativeUsbReset(conn.fileDescriptor)
-                }
+                UsbAudioStream.nativeUsbReset(conn.fileDescriptor)
             } catch (e: Exception) {
-                Log.w(TAG, "resetDevice on close failed: ${e.message}")
-            }
-            try {
-                conn.close()
-            } catch (_: Exception) {
+                Log.w(TAG, "nativeUsbReset on close failed: ${e.message}")
             }
         }
 
