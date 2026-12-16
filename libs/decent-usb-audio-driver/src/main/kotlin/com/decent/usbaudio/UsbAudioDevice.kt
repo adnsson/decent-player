@@ -29,6 +29,8 @@ class UsbAudioDevice private constructor(private val context: Context) {
     private var connection: UsbDeviceConnection? = null
     private var currentDevice: UsbDevice? = null
     private var claimedInterface: UsbInterface? = null
+    private var claimedControlInterface: UsbInterface? = null
+    private var zeroAltInterface: UsbInterface? = null
 
     companion object {
         private const val TAG = "UsbAudioDevice"
@@ -107,8 +109,6 @@ class UsbAudioDevice private constructor(private val context: Context) {
     fun openDevice(device: UsbDevice): UsbAudioDeviceInfo? {
         val cached = cachedDeviceInfo
         if (cached != null && connection != null) {
-            // Cache hanya valid untuk perangkat yang sama. Saat DAC diganti (mis. iBasso ->
-            // CX31993) tanpa closeDevice(), info lama (alt setting DSD, rate, fd) ikut terpakai.
             val cur = currentDevice
             if (cur != null &&
                 cur.deviceId == device.deviceId &&
@@ -168,12 +168,14 @@ class UsbAudioDevice private constructor(private val context: Context) {
             .map { device.getInterface(it) }
             .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_AUDIO && it.interfaceSubclass == 1 }
 
-        if (controlInterface != null) {
-            conn.claimInterface(controlInterface, true)
+        if (controlInterface != null && conn.claimInterface(controlInterface, true)) {
+            claimedControlInterface = controlInterface
         }
 
         val claimed = conn.claimInterface(streamingInterface, true)
         if (!claimed) {
+            claimedControlInterface?.let { conn.releaseInterface(it) }
+            claimedControlInterface = null
             conn.close()
             return null
         }
@@ -185,6 +187,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
                 it.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
                     it.interfaceSubclass == 2 && it.alternateSetting == 0
             }
+        zeroAltInterface = zeroAlt
         if (zeroAlt != null) {
             conn.setInterface(zeroAlt)
         }
@@ -636,11 +639,44 @@ class UsbAudioDevice private constructor(private val context: Context) {
         supportedRateRanges = emptyList()
         volumeControl = null
         pendingVolumePercent.set(-1)
-        claimedInterface?.let { iface ->
-            connection?.releaseInterface(iface)
-            claimedInterface = null
+
+        val conn = connection
+        if (conn != null) {
+            try {
+                zeroAltInterface?.let { conn.setInterface(it) }
+            } catch (_: Exception) {
+            }
+            claimedInterface?.let { iface ->
+                try {
+                    conn.releaseInterface(iface)
+                } catch (_: Exception) {
+                }
+            }
+            claimedControlInterface?.let { ctrlIface ->
+                try {
+                    conn.releaseInterface(ctrlIface)
+                } catch (_: Exception) {
+                }
+            }
+            // Reset bus USB agar driver kernel snd-usb-audio otomatis menempel kembali tanpa cabut-colok DAC
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    conn.resetDevice()
+                } else {
+                    UsbAudioStream.nativeUsbReset(conn.fileDescriptor)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "resetDevice on close failed: ${e.message}")
+            }
+            try {
+                conn.close()
+            } catch (_: Exception) {
+            }
         }
-        connection?.close()
+
+        zeroAltInterface = null
+        claimedInterface = null
+        claimedControlInterface = null
         connection = null
         currentDevice = null
     }
